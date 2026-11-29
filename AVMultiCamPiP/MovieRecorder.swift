@@ -25,6 +25,19 @@ class MovieRecorder {
 	
 	private(set) var isRecording = false
 	
+	/// While paused, incoming sample buffers are dropped instead of being appended.
+	/// The capture session keeps running so both previews stay live.
+	var isPaused = false
+	
+	/// Total time removed from the timeline by pauses. Subtracting it from every
+	/// sample keeps the finished movie continuous (no frozen frame, no silent gap).
+	/// Both recorders receive the same value so the two files stay in sync.
+	var timeOffset = CMTime.zero
+	
+	private var lastVideoPTS = CMTime.invalid
+	
+	private var lastAudioPTS = CMTime.invalid
+	
 	init?(outputURL: URL, audioSettings: [String: Any], videoSettings: [String: Any], videoTransform: CGAffineTransform) {
 		self.outputFileURL = outputURL
 		
@@ -55,12 +68,17 @@ class MovieRecorder {
 	func startRecording() {
 		sessionStartTime = .invalid
 		didReportFailure = false
+		timeOffset = .zero
+		isPaused = false
+		lastVideoPTS = .invalid
+		lastAudioPTS = .invalid
 		
 		isRecording = true
 	}
 	
 	func stopRecording(completion: @escaping (URL?) -> Void) {
 		isRecording = false
+		isPaused = false
 		
 		guard let assetWriter = assetWriter else {
 			completion(nil)
@@ -91,30 +109,81 @@ class MovieRecorder {
 	
 	// Must be called on the data output queue
 	func recordVideo(sampleBuffer: CMSampleBuffer) {
-		guard isRecording,
+		guard isRecording, !isPaused,
 			let assetWriter = assetWriter,
-			let assetWriterVideoInput = assetWriterVideoInput,
-			startSessionIfNeeded(assetWriter, with: sampleBuffer) else {
+			let assetWriterVideoInput = assetWriterVideoInput else {
+				return
+		}
+		
+		let buffer = retimed(sampleBuffer)
+		let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+		
+		guard startSessionIfNeeded(assetWriter, with: buffer),
+			!lastVideoPTS.isValid || pts > lastVideoPTS else {
 				return
 		}
 		
 		if assetWriterVideoInput.isReadyForMoreMediaData {
-			assetWriterVideoInput.append(sampleBuffer)
+			assetWriterVideoInput.append(buffer)
+			lastVideoPTS = pts
 		}
 	}
 	
 	// Must be called on the data output queue
 	func recordAudio(sampleBuffer: CMSampleBuffer) {
-		guard isRecording,
+		guard isRecording, !isPaused,
 			let assetWriter = assetWriter,
-			let assetWriterAudioInput = assetWriterAudioInput,
-			startSessionIfNeeded(assetWriter, with: sampleBuffer) else {
+			let assetWriterAudioInput = assetWriterAudioInput else {
+				return
+		}
+		
+		let buffer = retimed(sampleBuffer)
+		let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+		
+		guard startSessionIfNeeded(assetWriter, with: buffer),
+			!lastAudioPTS.isValid || pts > lastAudioPTS else {
 				return
 		}
 		
 		if assetWriterAudioInput.isReadyForMoreMediaData {
-			assetWriterAudioInput.append(sampleBuffer)
+			assetWriterAudioInput.append(buffer)
+			lastAudioPTS = pts
 		}
+	}
+	
+	/// Returns a copy of the sample buffer with every timestamp shifted earlier by
+	/// `timeOffset`, so paused intervals disappear from the output timeline.
+	/// The copy shares the original data buffers, so this is cheap enough per frame.
+	private func retimed(_ sampleBuffer: CMSampleBuffer) -> CMSampleBuffer {
+		guard timeOffset.isValid, timeOffset.seconds > 0 else {
+			return sampleBuffer
+		}
+		
+		let count = CMSampleBufferGetNumSamples(sampleBuffer)
+		guard count > 0 else { return sampleBuffer }
+		
+		var timing = [CMSampleTimingInfo](repeating: CMSampleTimingInfo(), count: count)
+		guard CMSampleBufferGetSampleTimingInfoArray(sampleBuffer,
+													  entryCount: count,
+													  arrayToFill: &timing,
+													  entriesNeededOut: nil) == noErr else {
+			return sampleBuffer
+		}
+		
+		for index in 0..<count {
+			timing[index].presentationTimeStamp = CMTimeSubtract(timing[index].presentationTimeStamp, timeOffset)
+			if timing[index].decodeTimeStamp.isValid {
+				timing[index].decodeTimeStamp = CMTimeSubtract(timing[index].decodeTimeStamp, timeOffset)
+			}
+		}
+		
+		var copy: CMSampleBuffer?
+		let status = CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault,
+														   sampleBuffer: sampleBuffer,
+														   sampleTimingEntryCount: count,
+														   sampleTimingArray: &timing,
+														   sampleBufferOut: &copy)
+		return status == noErr ? copy ?? sampleBuffer : sampleBuffer
 	}
 	
 	/*

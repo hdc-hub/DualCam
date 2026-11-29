@@ -35,6 +35,28 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 			resolutionControl.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8)
 		])
 		
+		// Recording HUD: the duration replaces the resolution control while recording,
+		// and the pause button sits beside the shutter (Voice Memos-style pairing).
+		view.addSubview(durationView)
+		view.addSubview(pauseButton)
+		NSLayoutConstraint.activate([
+			durationView.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
+			durationView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+			durationView.heightAnchor.constraint(equalToConstant: 34),
+			pauseButton.widthAnchor.constraint(equalToConstant: 64),
+			pauseButton.heightAnchor.constraint(equalToConstant: 64),
+			pauseButton.trailingAnchor.constraint(equalTo: recordButton.leadingAnchor, constant: -28),
+			pauseButton.centerYAnchor.constraint(equalTo: recordButton.centerYAnchor)
+		])
+		
+		// Keep the storyboard's centering constraint so the pause + stop pair can be
+		// centered as a group while recording.
+		recordButtonCenterXConstraint = view.constraints.first { constraint in
+			let firstMatches = (constraint.firstItem as? UIView) === recordButton && constraint.firstAttribute == .centerX
+			let secondMatches = (constraint.secondItem as? UIView) === recordButton && constraint.secondAttribute == .centerX
+			return firstMatches || secondMatches
+		}
+		
 		// Set up the back and front video preview views.
 		backCameraVideoPreviewView.videoPreviewLayer.setSessionWithNoConnection(session)
 		frontCameraVideoPreviewView.videoPreviewLayer.setSessionWithNoConnection(session)
@@ -866,6 +888,202 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 	
 	// MARK: Recording Movies
 	
+	// MARK: - Recording state, duration and controls
+	
+	private enum RecordingState {
+		case idle, recording, paused
+	}
+	
+	private var recordingState: RecordingState = .idle
+	
+	/// Recorded time excluding every paused interval.
+	private var accumulatedDuration: TimeInterval = 0
+	private var segmentStartDate: Date?
+	private var pauseStartDate: Date?
+	private var totalPausedDuration: TimeInterval = 0
+	private var durationTimer: Timer?
+	private var recordButtonCenterXConstraint: NSLayoutConstraint?
+	
+	private var currentDuration: TimeInterval {
+		accumulatedDuration + (recordingState == .recording ? Date().timeIntervalSince(segmentStartDate ?? Date()) : 0)
+	}
+	
+	private lazy var durationLabel: UILabel = {
+		let label = UILabel()
+		label.text = "00:00"
+		label.textColor = .white
+		label.font = .monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
+		label.textAlignment = .center
+		label.translatesAutoresizingMaskIntoConstraints = false
+		return label
+	}()
+	
+	/// An iOS-style capsule with a red recording dot and a monospaced mm:ss timer.
+	private lazy var durationView: UIView = {
+		let container = UIView()
+		container.translatesAutoresizingMaskIntoConstraints = false
+		container.backgroundColor = UIColor(white: 0.08, alpha: 0.62)
+		container.layer.cornerRadius = 17
+		container.layer.cornerCurve = .continuous
+		container.isHidden = true
+		container.isUserInteractionEnabled = false
+		
+		let dot = UIView()
+		dot.translatesAutoresizingMaskIntoConstraints = false
+		dot.backgroundColor = .systemRed
+		dot.layer.cornerRadius = 5
+		container.addSubview(dot)
+		container.addSubview(durationLabel)
+		
+		NSLayoutConstraint.activate([
+			dot.widthAnchor.constraint(equalToConstant: 10),
+			dot.heightAnchor.constraint(equalToConstant: 10),
+			dot.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+			dot.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+			durationLabel.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 8),
+			durationLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+			durationLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor)
+		])
+		return container
+	}()
+	
+	/// Voice Memos-style round control: pause while recording, play to resume.
+	private lazy var pauseButton: UIButton = {
+		let button = UIButton(type: .custom)
+		button.translatesAutoresizingMaskIntoConstraints = false
+		button.backgroundColor = UIColor(white: 0.14, alpha: 0.58)
+		button.layer.cornerRadius = 32
+		button.layer.cornerCurve = .continuous
+		button.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
+		button.layer.borderWidth = 1
+		button.tintColor = .white
+		button.isHidden = true
+		button.isAccessibilityElement = true
+		button.addTarget(self, action: #selector(togglePause), for: .touchUpInside)
+		return button
+	}()
+	
+	// MARK: Duration
+	
+	private func beginDurationTracking() {
+		accumulatedDuration = 0
+		totalPausedDuration = 0
+		pauseStartDate = nil
+		segmentStartDate = Date()
+		recordingState = .recording
+		startDurationTimer()
+		updateDurationLabel()
+	}
+	
+	private func pauseDurationTracking() {
+		if let start = segmentStartDate {
+			accumulatedDuration += Date().timeIntervalSince(start)
+		}
+		segmentStartDate = nil
+		pauseStartDate = Date()
+		recordingState = .paused
+		stopDurationTimer()
+		updateDurationLabel()
+	}
+	
+	/// Returns the accumulated pause time as a CMTime so both recorders can shift
+	/// their sample timestamps by exactly the same amount.
+	private func resumeDurationTracking() -> CMTime {
+		if let pauseStart = pauseStartDate {
+			totalPausedDuration += Date().timeIntervalSince(pauseStart)
+		}
+		pauseStartDate = nil
+		segmentStartDate = Date()
+		recordingState = .recording
+		startDurationTimer()
+		updateDurationLabel()
+		return CMTime(seconds: totalPausedDuration, preferredTimescale: 1_000_000_000)
+	}
+	
+	private func endDurationTracking() {
+		stopDurationTimer()
+		accumulatedDuration = 0
+		totalPausedDuration = 0
+		segmentStartDate = nil
+		pauseStartDate = nil
+		recordingState = .idle
+		updateDurationLabel()
+	}
+	
+	private func startDurationTimer() {
+		stopDurationTimer()
+		let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+			self?.updateDurationLabel()
+		}
+		RunLoop.main.add(timer, forMode: .common)
+		durationTimer = timer
+	}
+	
+	private func stopDurationTimer() {
+		durationTimer?.invalidate()
+		durationTimer = nil
+	}
+	
+	private func updateDurationLabel() {
+		let total = max(0, Int(currentDuration))
+		durationLabel.text = String(format: "%02d:%02d", total / 60, total % 60)
+	}
+	
+	// MARK: Pause / resume
+	
+	@objc private func togglePause() {
+		UIImpactFeedbackGenerator(style: .light).impactOccurred()
+		
+		switch recordingState {
+		case .recording:
+			pauseDurationTracking()
+			updateRecordingControls()
+			dataOutputQueue.async {
+				self.frontCameraMovieRecorder?.isPaused = true
+				self.backCameraMovieRecorder?.isPaused = true
+			}
+			
+		case .paused:
+			let offset = resumeDurationTracking()
+			updateRecordingControls()
+			dataOutputQueue.async {
+				self.frontCameraMovieRecorder?.timeOffset = offset
+				self.backCameraMovieRecorder?.timeOffset = offset
+				self.frontCameraMovieRecorder?.isPaused = false
+				self.backCameraMovieRecorder?.isPaused = false
+			}
+			
+		case .idle:
+			break
+		}
+	}
+	
+	/// Single entry point for the recording UI: HUD visibility, pause icon,
+	/// shutter state and the centered pause + stop pair.
+	private func updateRecordingControls() {
+		let isActive = recordingState != .idle
+		
+		recordButton.isRecording = isActive
+		resolutionControl.isEnabled = session.isRunning && !isActive
+		resolutionControl.isHidden = isActive
+		durationView.isHidden = !isActive
+		pauseButton.isHidden = !isActive
+		
+		let symbolName = recordingState == .paused ? "play.fill" : "pause.fill"
+		let configuration = UIImage.SymbolConfiguration(pointSize: 26, weight: .semibold)
+		pauseButton.setImage(UIImage(systemName: symbolName, withConfiguration: configuration), for: .normal)
+		pauseButton.accessibilityLabel = recordingState == .paused ? "继续录制" : "暂停录制"
+		
+		let offset: CGFloat = isActive ? 46 : 0
+		if recordButtonCenterXConstraint?.constant != offset {
+			recordButtonCenterXConstraint?.constant = offset
+			UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85,
+						   initialSpringVelocity: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+				self.view.layoutIfNeeded()
+			}
+		}
+	}
+	
 	private var frontCameraMovieRecorder: MovieRecorder?
 	
 	private var backCameraMovieRecorder: MovieRecorder?
@@ -893,16 +1111,23 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 	private func updateRecordButtonWithRecordingState(_ isRecording: Bool) {
 		// The shutter is a shape, not a label: a red circle means ready, a red
 		// rounded square means recording. The button owns the animated transition.
-		recordButton.isRecording = isRecording
 		recordButton.isEnabled = session.isRunning
-		
-		// The capture format can only change while not recording
-		resolutionControl.isEnabled = session.isRunning && !isRecording
+		updateRecordingControls()
 	}
 
 	@IBAction private func toggleMovieRecording(_ recordButton: UIButton) {
 		UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 		recordButton.isEnabled = false
+		
+		let wasActive = recordingState != .idle
+		
+		// Duration state changes run on the main queue because the timer lives there.
+		if wasActive {
+			endDurationTracking()
+		} else {
+			beginDurationTracking()
+		}
+		updateRecordingControls()
 		
 		dataOutputQueue.async {
 			defer {
@@ -911,7 +1136,7 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 				}
 			}
 			
-			if self.isRecording {
+			if wasActive {
 				self.stopRecordingAndSaveToPhotoLibrary(showSaveConfirmation: true)
 			} else {
 				self.startRecording()
@@ -975,6 +1200,12 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 			if self.isRecording {
 				self.stopRecordingAndSaveToPhotoLibrary()
 			}
+		}
+		
+		// Interruptions and backgrounding must also tear down the timer and HUD.
+		DispatchQueue.main.async {
+			self.endDurationTracking()
+			self.updateRecordButtonWithRecordingState(false)
 		}
 	}
 	
