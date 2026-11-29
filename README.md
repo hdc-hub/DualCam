@@ -1,0 +1,44 @@
+# DualCam 双摄同录
+
+基于 Apple 官方示例 [AVMultiCamPiP](https://developer.apple.com/documentation/avfoundation/avmulticampip-capturing-from-multiple-cameras)（WWDC19 Session 225）改造的 iOS 前后双摄同录 App：前后摄像头**同时录制**，各保存一个独立视频文件，带声音。
+
+## 功能
+
+- 前后摄像头同时录制，停止后自动存入相册，生成两个文件：
+  - `DualCam_日期时间_front.mp4`（前摄）
+  - `DualCam_日期时间_back.mp4`（后摄）
+  - 同名前缀便于配对
+- 单路麦克风，同一音轨写入两个文件
+- HEVC 编码：720p ≈ 3 Mbps / 1080p ≈ 6 Mbps（约 25 / 50 MB 每路每分钟）
+- 顶部 720p / 1080p 分段切换（记住选择；超出机型多摄硬件预算自动退回 720p 并提示）
+- 双击画面交换前后摄像头的大小窗位置
+- 来电、退后台、会话中断时自动收尾保存已录内容，不产生损坏文件
+- 相册权限被拒时视频转存到「文件」App → 我的 iPhone → 双摄同录，不丢失
+
+## 设备要求
+
+- iPhone XS / XR 及之后机型（A12 芯片以上；运行时以 `AVCaptureMultiCamSession.isMultiCamSupported` 判断），iPhone 13 Pro 完全支持
+- iOS 15.0+
+- 模拟器没有多摄硬件，**必须真机运行**
+
+## 安装
+
+见 [安装说明.md](安装说明.md)：一台装了 Xcode 的 Mac + 免费 Apple ID 即可自签安装（签名 7 天过期，重新 ⌘R 续签；相册视频不受影响）。
+
+## 技术说明
+
+- `AVCaptureMultiCamSession` + 双 `AVCaptureVideoDataOutput` + 双 `AVAssetWriter`（每个摄像头一个录制器）
+- 删除了官方示例的 Metal 画中画合成器（分文件录制不需要），预览用两个独立的 `AVCaptureVideoPreviewLayer`
+- 采集格式锁定 30 fps，像素格式优先 420f（缓冲内存减半），HEVC 直编免转换
+- 硬件成本检测（`hardwareCost` / `systemPressureCost` > 1.0 自动降级）沿用官方示例逻辑
+
+## 已知限制
+
+- 多机会话不能用虚拟设备：无法像系统相机那样无缝切换超广角/长焦，画质与系统相机略有差距
+- 无拍照、变焦、闪光灯
+- 系统压力过大时自动降帧（15–20 fps），双摄同录发热耗电高于普通录制属正常现象
+- 系统自带相机的「双拍」功能仅 iPhone 17 系列可用，本 App 是旧机型实现同类功能的途径
+
+## 许可
+
+基于 Apple 示例代码修改，原始许可见 [LICENSE.txt](LICENSE.txt)。
