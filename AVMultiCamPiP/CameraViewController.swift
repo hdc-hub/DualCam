@@ -1,0 +1,1352 @@
+/*
+See the LICENSE.txt file for this sample’s licensing information.
+
+Abstract:
+Implements the view controller for the camera interface.
+*/
+
+import UIKit
+import AVFoundation
+import Photos
+
+class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureVideoDataOutputSampleBufferDelegate {
+	
+	// MARK: View Controller Life Cycle
+	
+	override func viewDidLoad() {
+		super.viewDidLoad()
+		
+		// Allow users to double tap to switch between the front and back cameras being in a PiP
+		let togglePiPDoubleTapGestureRecognizer = UITapGestureRecognizer(target: self, action: #selector(togglePiP))
+		togglePiPDoubleTapGestureRecognizer.numberOfTapsRequired = 2
+		view.addGestureRecognizer(togglePiPDoubleTapGestureRecognizer)
+		
+		// Disable UI. Enable the UI later, if and only if the session starts running.
+		recordButton.isEnabled = false
+		resolutionControl.isEnabled = false
+		
+		// Add the resolution control on top of the video previews
+		view.addSubview(resolutionControl)
+		NSLayoutConstraint.activate([
+			resolutionControl.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
+			resolutionControl.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8)
+		])
+		
+		// Set up the back and front video preview views.
+		backCameraVideoPreviewView.videoPreviewLayer.setSessionWithNoConnection(session)
+		frontCameraVideoPreviewView.videoPreviewLayer.setSessionWithNoConnection(session)
+		
+		// Store the back and front video preview layers so we can connect them to their inputs
+		backCameraVideoPreviewLayer = backCameraVideoPreviewView.videoPreviewLayer
+		frontCameraVideoPreviewLayer = frontCameraVideoPreviewView.videoPreviewLayer
+		
+		UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+		
+		/*
+		Configure the capture session.
+		In general it is not safe to mutate an AVCaptureSession or any of its
+		inputs, outputs, or connections from multiple threads at the same time.
+		
+		Don't do this on the main queue, because AVCaptureMultiCamSession.startRunning()
+		is a blocking call, which can take a long time. Dispatch session setup
+		to the sessionQueue so as not to block the main queue, which keeps the UI responsive.
+		*/
+		sessionQueue.async {
+			self.configureSession()
+			
+			if self.setupResult == .success && self.storedRecordingQuality != .hd720p {
+				/*
+				Both cameras start at 720p, which always fits in the session's hardware budget. Switch to the
+				resolution the user picked previously, falling back to 720p if it exceeds the budget.
+				*/
+				self.setRecordingQuality(self.storedRecordingQuality)
+				
+				DispatchQueue.main.async {
+					self.updateResolutionControlWithRecordingQuality()
+				}
+			}
+		}
+		
+		// Keep the screen awake
+		UIApplication.shared.isIdleTimerDisabled = true
+	}
+	
+	override func viewWillAppear(_ animated: Bool) {
+		super.viewWillAppear(animated)
+		
+		sessionQueue.async {
+			switch self.setupResult {
+			case .success:
+				// Only setup observers and start the session running if setup succeeded.
+				self.addObservers()
+				self.session.startRunning()
+				self.isSessionRunning = self.session.isRunning
+				
+			case .notAuthorized:
+				DispatchQueue.main.async {
+					let message = "没有相机访问权限，请在设置中开启"
+					let actions = [
+						UIAlertAction(title: "好", style: .cancel, handler: nil),
+						UIAlertAction(title: "设置", style: .`default`, handler: { _ in
+							if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+								UIApplication.shared.open(settingsURL, options: [:], completionHandler: nil)
+							}
+						})]
+					
+					self.alert(title: Bundle.main.applicationName, message: message, actions: actions)
+				}
+				
+			case .configurationFailed:
+				DispatchQueue.main.async {
+					let message = "无法启动摄像头"
+					let actions = [UIAlertAction(title: "好", style: .cancel, handler: nil)]
+					
+					self.alert(title: Bundle.main.applicationName, message: message, actions: actions)
+				}
+				
+			case .multiCamNotSupported:
+				DispatchQueue.main.async {
+					let message = "此设备不支持前后摄像头同时录制"
+					let actions = [UIAlertAction(title: "好", style: .cancel, handler: nil)]
+					
+					self.alert(title: Bundle.main.applicationName, message: message, actions: actions)
+				}
+			}
+		}
+	}
+	
+	override func viewWillDisappear(_ animated: Bool) {
+		sessionQueue.async {
+			if self.setupResult == .success {
+				self.session.stopRunning()
+				self.isSessionRunning = self.session.isRunning
+				self.removeObservers()
+			}
+		}
+		
+		super.viewWillDisappear(animated)
+	}
+	
+	@objc // Expose to Objective-C for use with #selector()
+	private func didEnterBackground(notification: NSNotification) {
+		// The cameras are unavailable in the background, so finish the recording instead of leaving a gap in the movies
+		stopRecordingIfNecessary()
+	}
+	
+	// MARK: KVO and Notifications
+	
+	private var sessionRunningContext = 0
+	
+	private var keyValueObservations = [NSKeyValueObservation]()
+	
+	private func addObservers() {
+		let keyValueObservation = session.observe(\.isRunning, options: .new) { _, change in
+			guard let isSessionRunning = change.newValue else { return }
+			
+			DispatchQueue.main.async {
+				self.recordButton.isEnabled = isSessionRunning
+				self.resolutionControl.isEnabled = isSessionRunning && !self.isRecording
+			}
+		}
+		keyValueObservations.append(keyValueObservation)
+		
+		let systemPressureStateObservation = observe(\.self.backCameraDeviceInput?.device.systemPressureState, options: .new) { _, change in
+			guard let systemPressureState = change.newValue as? AVCaptureDevice.SystemPressureState else { return }
+			self.setRecommendedFrameRateRangeForPressureState(systemPressureState)
+		}
+		keyValueObservations.append(systemPressureStateObservation)
+		
+		NotificationCenter.default.addObserver(self,
+											   selector: #selector(didEnterBackground),
+											   name: UIApplication.didEnterBackgroundNotification,
+											   object: nil)
+		
+		NotificationCenter.default.addObserver(self,
+											   selector: #selector(sessionRuntimeError),
+											   name: .AVCaptureSessionRuntimeError,
+											   object: session)
+		
+		// A session can run only when the app is full screen. It will be interrupted in a multi-app layout.
+		// Add observers to handle these session interruptions and inform the user.
+		// See AVCaptureSessionWasInterruptedNotification for other interruption reasons.
+		
+		NotificationCenter.default.addObserver(self,
+											   selector: #selector(sessionWasInterrupted),
+											   name: .AVCaptureSessionWasInterrupted,
+											   object: session)
+		
+		NotificationCenter.default.addObserver(self,
+											   selector: #selector(sessionInterruptionEnded),
+											   name: .AVCaptureSessionInterruptionEnded,
+											   object: session)
+	}
+	
+	private func removeObservers() {
+		for keyValueObservation in keyValueObservations {
+			keyValueObservation.invalidate()
+		}
+		
+		keyValueObservations.removeAll()
+	}
+	
+	// MARK: Video Preview PiP Management
+	
+	private var pipDevicePosition: AVCaptureDevice.Position = .front
+	
+	@IBOutlet private var frontCameraPiPConstraints: [NSLayoutConstraint]!
+	
+	@IBOutlet private var backCameraPiPConstraints: [NSLayoutConstraint]!
+	
+	@objc // Expose to Objective-C for use with #selector()
+	private func togglePiP() {
+		// Disable animations so the views move immediately
+		CATransaction.begin()
+		UIView.setAnimationsEnabled(false)
+		CATransaction.setDisableActions(true)
+		
+		if pipDevicePosition == .front {
+			NSLayoutConstraint.deactivate(frontCameraPiPConstraints)
+			NSLayoutConstraint.activate(backCameraPiPConstraints)
+			view.sendSubviewToBack(frontCameraVideoPreviewView)
+			pipDevicePosition = .back
+		} else {
+			NSLayoutConstraint.deactivate(backCameraPiPConstraints)
+			NSLayoutConstraint.activate(frontCameraPiPConstraints)
+			view.sendSubviewToBack(backCameraVideoPreviewView)
+			pipDevicePosition = .front
+		}
+		
+		CATransaction.commit()
+		UIView.setAnimationsEnabled(true)
+		CATransaction.setDisableActions(false)
+	}
+	
+	// MARK: Capture Session Management
+	
+	@IBOutlet private var resumeButton: UIButton!
+	
+	@IBOutlet private var cameraUnavailableLabel: UILabel!
+	
+	private enum SessionSetupResult {
+		case success
+		case notAuthorized
+		case configurationFailed
+		case multiCamNotSupported
+	}
+	
+	private let session = AVCaptureMultiCamSession()
+	
+	private var isSessionRunning = false
+	
+	private let sessionQueue = DispatchQueue(label: "session queue") // Communicate with the session and other session objects on this queue.
+	
+	private let dataOutputQueue = DispatchQueue(label: "data output queue")
+	
+	private var setupResult: SessionSetupResult = .success
+	
+	@objc dynamic private(set) var backCameraDeviceInput: AVCaptureDeviceInput?
+	
+	private let backCameraVideoDataOutput = AVCaptureVideoDataOutput()
+	
+	@IBOutlet private var backCameraVideoPreviewView: PreviewView!
+	
+	private weak var backCameraVideoPreviewLayer: AVCaptureVideoPreviewLayer?
+	
+	private var frontCameraDeviceInput: AVCaptureDeviceInput?
+	
+	private let frontCameraVideoDataOutput = AVCaptureVideoDataOutput()
+	
+	@IBOutlet private var frontCameraVideoPreviewView: PreviewView!
+	
+	private weak var frontCameraVideoPreviewLayer: AVCaptureVideoPreviewLayer?
+	
+	private var microphoneDeviceInput: AVCaptureDeviceInput?
+	
+	private let microphoneAudioDataOutput = AVCaptureAudioDataOutput()
+	
+	// Must be called on the session queue
+	private func configureSession() {
+		guard setupResult == .success else { return }
+		
+		guard AVCaptureMultiCamSession.isMultiCamSupported else {
+			print("MultiCam not supported on this device")
+			setupResult = .multiCamNotSupported
+			return
+		}
+		
+		// When using AVCaptureMultiCamSession, it is best to manually add connections from AVCaptureInputs to AVCaptureOutputs
+		session.beginConfiguration()
+		defer {
+			session.commitConfiguration()
+			if setupResult == .success {
+				checkSystemCost()
+			}
+		}
+
+		guard configureBackCamera() else {
+			setupResult = .configurationFailed
+			return
+		}
+		
+		guard configureFrontCamera() else {
+			setupResult = .configurationFailed
+			return
+		}
+		
+		guard configureMicrophone() else {
+			setupResult = .configurationFailed
+			return
+		}
+	}
+	
+	private func configureBackCamera() -> Bool {
+		session.beginConfiguration()
+		defer {
+			session.commitConfiguration()
+		}
+		
+		// Find the back camera
+		guard let backCamera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
+			print("Could not find the back camera")
+			return false
+		}
+		
+		// Add the back camera input to the session
+		do {
+			backCameraDeviceInput = try AVCaptureDeviceInput(device: backCamera)
+			
+			guard let backCameraDeviceInput = backCameraDeviceInput,
+				session.canAddInput(backCameraDeviceInput) else {
+				print("Could not add back camera device input")
+				return false
+			}
+			session.addInputWithNoConnections(backCameraDeviceInput)
+		} catch {
+			print("Could not create back camera device input: \(error)")
+			return false
+		}
+		
+		// Start at 720p at 30 fps, which always fits in the multi-cam session's hardware budget
+		if !setCaptureFormat(backCamera, to: .hd720p) {
+			print("Using the default capture format for the back camera")
+		}
+		
+		// Find the back camera device input's video port
+		guard let backCameraDeviceInput = backCameraDeviceInput,
+			let backCameraVideoPort = backCameraDeviceInput.ports(for: .video,
+																  sourceDeviceType: backCamera.deviceType,
+																  sourceDevicePosition: backCamera.position).first else {
+																	print("Could not find the back camera device input's video port")
+																	return false
+		}
+		
+		// Add the back camera video data output
+		guard session.canAddOutput(backCameraVideoDataOutput) else {
+			print("Could not add the back camera video data output")
+			return false
+		}
+		session.addOutputWithNoConnections(backCameraVideoDataOutput)
+		backCameraVideoDataOutput.videoSettings = preferredVideoSettings(for: backCameraVideoDataOutput)
+		
+		backCameraVideoDataOutput.setSampleBufferDelegate(self, queue: dataOutputQueue)
+		
+		// Connect the back camera device input to the back camera video data output
+		let backCameraVideoDataOutputConnection = AVCaptureConnection(inputPorts: [backCameraVideoPort], output: backCameraVideoDataOutput)
+		guard session.canAddConnection(backCameraVideoDataOutputConnection) else {
+			print("Could not add a connection to the back camera video data output")
+			return false
+		}
+		session.addConnection(backCameraVideoDataOutputConnection)
+		backCameraVideoDataOutputConnection.videoOrientation = .portrait
+
+		// Connect the back camera device input to the back camera video preview layer
+		guard let backCameraVideoPreviewLayer = backCameraVideoPreviewLayer else {
+			return false
+		}
+		let backCameraVideoPreviewLayerConnection = AVCaptureConnection(inputPort: backCameraVideoPort, videoPreviewLayer: backCameraVideoPreviewLayer)
+		guard session.canAddConnection(backCameraVideoPreviewLayerConnection) else {
+			print("Could not add a connection to the back camera video preview layer")
+			return false
+		}
+		session.addConnection(backCameraVideoPreviewLayerConnection)
+		
+		return true
+	}
+	
+	private func configureFrontCamera() -> Bool {
+		session.beginConfiguration()
+		defer {
+			session.commitConfiguration()
+		}
+		
+		// Find the front camera
+		guard let frontCamera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front) else {
+			print("Could not find the front camera")
+			return false
+		}
+		
+		// Add the front camera input to the session
+		do {
+			frontCameraDeviceInput = try AVCaptureDeviceInput(device: frontCamera)
+			
+			guard let frontCameraDeviceInput = frontCameraDeviceInput,
+				session.canAddInput(frontCameraDeviceInput) else {
+				print("Could not add front camera device input")
+				return false
+			}
+			session.addInputWithNoConnections(frontCameraDeviceInput)
+		} catch {
+			print("Could not create front camera device input: \(error)")
+			return false
+		}
+		
+		// Start at 720p at 30 fps, which always fits in the multi-cam session's hardware budget
+		if !setCaptureFormat(frontCamera, to: .hd720p) {
+			print("Using the default capture format for the front camera")
+		}
+		
+		// Find the front camera device input's video port
+		guard let frontCameraDeviceInput = frontCameraDeviceInput,
+			let frontCameraVideoPort = frontCameraDeviceInput.ports(for: .video,
+																	sourceDeviceType: frontCamera.deviceType,
+																	sourceDevicePosition: frontCamera.position).first else {
+																		print("Could not find the front camera device input's video port")
+																		return false
+		}
+		
+		// Add the front camera video data output
+		guard session.canAddOutput(frontCameraVideoDataOutput) else {
+			print("Could not add the front camera video data output")
+			return false
+		}
+		session.addOutputWithNoConnections(frontCameraVideoDataOutput)
+		frontCameraVideoDataOutput.videoSettings = preferredVideoSettings(for: frontCameraVideoDataOutput)
+		
+		frontCameraVideoDataOutput.setSampleBufferDelegate(self, queue: dataOutputQueue)
+		
+		// Connect the front camera device input to the front camera video data output
+		let frontCameraVideoDataOutputConnection = AVCaptureConnection(inputPorts: [frontCameraVideoPort], output: frontCameraVideoDataOutput)
+		guard session.canAddConnection(frontCameraVideoDataOutputConnection) else {
+			print("Could not add a connection to the front camera video data output")
+			return false
+		}
+		session.addConnection(frontCameraVideoDataOutputConnection)
+		frontCameraVideoDataOutputConnection.videoOrientation = .portrait
+		frontCameraVideoDataOutputConnection.automaticallyAdjustsVideoMirroring = false
+		frontCameraVideoDataOutputConnection.isVideoMirrored = true
+
+		// Connect the front camera device input to the front camera video preview layer
+		guard let frontCameraVideoPreviewLayer = frontCameraVideoPreviewLayer else {
+			return false
+		}
+		let frontCameraVideoPreviewLayerConnection = AVCaptureConnection(inputPort: frontCameraVideoPort, videoPreviewLayer: frontCameraVideoPreviewLayer)
+		guard session.canAddConnection(frontCameraVideoPreviewLayerConnection) else {
+			print("Could not add a connection to the front camera video preview layer")
+			return false
+		}
+		session.addConnection(frontCameraVideoPreviewLayerConnection)
+		frontCameraVideoPreviewLayerConnection.automaticallyAdjustsVideoMirroring = false
+		frontCameraVideoPreviewLayerConnection.isVideoMirrored = true
+		
+		return true
+	}
+	
+	private func configureMicrophone() -> Bool {
+		session.beginConfiguration()
+		defer {
+			session.commitConfiguration()
+		}
+		
+		// Find the microphone
+		guard let microphone = AVCaptureDevice.default(for: .audio) else {
+			print("Could not find the microphone")
+			return false
+		}
+		
+		// Add the microphone input to the session
+		do {
+			microphoneDeviceInput = try AVCaptureDeviceInput(device: microphone)
+			
+			guard let microphoneDeviceInput = microphoneDeviceInput,
+				session.canAddInput(microphoneDeviceInput) else {
+				print("Could not add microphone device input")
+				return false
+			}
+			session.addInputWithNoConnections(microphoneDeviceInput)
+		} catch {
+			print("Could not create microphone input: \(error)")
+			return false
+		}
+		
+		/*
+		Find the audio device input's audio port, preferring the microphone that faces the back camera so that
+		the recording picks up what the back camera sees.
+		*/
+		guard let microphoneDeviceInput = microphoneDeviceInput else {
+			return false
+		}
+		let microphonePorts = microphoneDeviceInput.ports(for: .audio,
+														  sourceDeviceType: microphone.deviceType,
+														  sourceDevicePosition: .back) +
+			microphoneDeviceInput.ports(for: .audio,
+										sourceDeviceType: microphone.deviceType,
+										sourceDevicePosition: .front)
+		guard let microphonePort = microphonePorts.first else {
+			print("Could not find the audio device input's audio port")
+			return false
+		}
+		
+		// Add the microphone audio data output
+		guard session.canAddOutput(microphoneAudioDataOutput) else {
+			print("Could not add the microphone audio data output")
+			return false
+		}
+		session.addOutputWithNoConnections(microphoneAudioDataOutput)
+		microphoneAudioDataOutput.setSampleBufferDelegate(self, queue: dataOutputQueue)
+		
+		// Connect the microphone port to the audio data output
+		let microphoneAudioDataOutputConnection = AVCaptureConnection(inputPorts: [microphonePort], output: microphoneAudioDataOutput)
+		guard session.canAddConnection(microphoneAudioDataOutputConnection) else {
+			print("Could not add a connection to the microphone audio data output")
+			return false
+		}
+		session.addConnection(microphoneAudioDataOutputConnection)
+		
+		return true
+	}
+	
+	/*
+	Preferences the 420f pixel format, which uses half the memory of BGRA and can be compressed without a conversion.
+	Falls back to the BGRA variants, preferring the compressed ones to reduce the session's memory bandwidth.
+	*/
+	private func preferredVideoSettings(for videoDataOutput: AVCaptureVideoDataOutput) -> [String: Any] {
+		let availablePixelFormatTypes = videoDataOutput.availableVideoPixelFormatTypes
+		let pixelFormatType: OSType
+		
+		if availablePixelFormatTypes.contains(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+			pixelFormatType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+		} else if availablePixelFormatTypes.contains(kCVPixelFormatType_Lossy_32BGRA) {
+			pixelFormatType = kCVPixelFormatType_Lossy_32BGRA
+		} else if availablePixelFormatTypes.contains(kCVPixelFormatType_Lossless_32BGRA) {
+			pixelFormatType = kCVPixelFormatType_Lossless_32BGRA
+		} else {
+			pixelFormatType = kCVPixelFormatType_32BGRA
+		}
+		
+		return [kCVPixelBufferPixelFormatTypeKey as String: Int(pixelFormatType)]
+	}
+	
+	@objc // Expose to Objective-C for use with #selector()
+	private func sessionWasInterrupted(notification: NSNotification) {
+		// Finish the recording so the movies don't end up with a gap
+		stopRecordingIfNecessary()
+		
+		// In iOS 9 and later, the userInfo dictionary contains information on why the session was interrupted.
+		if let userInfoValue = notification.userInfo?[AVCaptureSessionInterruptionReasonKey] as AnyObject?,
+			let reasonIntegerValue = userInfoValue.integerValue,
+			let reason = AVCaptureSession.InterruptionReason(rawValue: reasonIntegerValue) {
+			print("Capture session was interrupted (\(reason))")
+			
+			if reason == .videoDeviceInUseByAnotherClient {
+				// Simply fade-in a button to enable the user to try to resume the session running.
+				resumeButton.isHidden = false
+				resumeButton.alpha = 0.0
+				UIView.animate(withDuration: 0.25) {
+					self.resumeButton.alpha = 1.0
+				}
+			} else if reason == .videoDeviceNotAvailableWithMultipleForegroundApps {
+				// Simply fade-in a label to inform the user that the camera is unavailable.
+				cameraUnavailableLabel.isHidden = false
+				cameraUnavailableLabel.alpha = 0.0
+				UIView.animate(withDuration: 0.25) {
+					self.cameraUnavailableLabel.alpha = 1.0
+				}
+			}
+		}
+	}
+	
+	@objc // Expose to Objective-C for use with #selector()
+	private func sessionInterruptionEnded(notification: NSNotification) {
+		if !resumeButton.isHidden {
+			UIView.animate(withDuration: 0.25,
+						   animations: {
+				self.resumeButton.alpha = 0
+			}, completion: { _ in
+				self.resumeButton.isHidden = true
+			})
+		}
+		if !cameraUnavailableLabel.isHidden {
+			UIView.animate(withDuration: 0.25,
+						   animations: {
+				self.cameraUnavailableLabel.alpha = 0
+			}, completion: { _ in
+				self.cameraUnavailableLabel.isHidden = true
+			})
+		}
+	}
+	
+	@objc // Expose to Objective-C for use with #selector()
+	private func sessionRuntimeError(notification: NSNotification) {
+		guard let errorValue = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError else {
+			return
+		}
+		
+		let error = AVError(_nsError: errorValue)
+		print("Capture session runtime error: \(error)")
+		
+		// Finish the recording since no more sample buffers arrive until the session runs again
+		stopRecordingIfNecessary()
+		
+		/*
+		Automatically try to restart the session running if media services were
+		reset and the last start running succeeded. Otherwise, enable the user
+		to try to resume the session running.
+		*/
+		if error.code == .mediaServicesWereReset {
+			sessionQueue.async {
+				if self.isSessionRunning {
+					self.session.startRunning()
+					self.isSessionRunning = self.session.isRunning
+				} else {
+					DispatchQueue.main.async {
+						self.resumeButton.isHidden = false
+					}
+				}
+			}
+		} else {
+			resumeButton.isHidden = false
+		}
+	}
+	
+	@IBAction private func resumeInterruptedSession(_ sender: UIButton) {
+		sessionQueue.async {
+			/*
+			The session might fail to start running. A failure to start the session running will be communicated via
+			a session runtime error notification. To avoid repeatedly failing to start the session
+			running, we only try to restart the session running in the session runtime error handler
+			if we aren't trying to resume the session running.
+			*/
+			self.session.startRunning()
+			self.isSessionRunning = self.session.isRunning
+			if !self.session.isRunning {
+				DispatchQueue.main.async {
+					let message = "无法恢复摄像头"
+					let actions = [
+						UIAlertAction(title: "好", style: .cancel,
+									  handler: nil)]
+					self.alert(title: Bundle.main.applicationName, message: message, actions: actions)
+				}
+			} else {
+				DispatchQueue.main.async {
+					self.resumeButton.isHidden = true
+				}
+			}
+		}
+	}
+	
+	func alert(title: String, message: String, actions: [UIAlertAction]) {
+		let alertController = UIAlertController(title: title,
+												message: message,
+												preferredStyle: .alert)
+		
+		actions.forEach {
+			alertController.addAction($0)
+		}
+		
+		self.present(alertController, animated: true, completion: nil)
+	}
+	
+	// MARK: Recording Quality
+	
+	/// A resolution both cameras record at. Both cameras always fit in the multi-cam session's hardware budget at 720p.
+	private enum RecordingQuality: Int, CaseIterable {
+		case hd720p
+		case fullHD1080p
+		
+		var title: String {
+			switch self {
+			case .hd720p: return "720p"
+			case .fullHD1080p: return "1080p"
+			}
+		}
+		
+		/// Width of the matching capture format. The connection rotates its frames to portrait, swapping the dimensions
+		var width: Int32 {
+			switch self {
+			case .hd720p: return 1280
+			case .fullHD1080p: return 1920
+			}
+		}
+		
+		/// Average bit rate of each recorded movie
+		var bitRate: Int {
+			switch self {
+			case .hd720p: return 3_000_000
+			case .fullHD1080p: return 6_000_000
+			}
+		}
+	}
+	
+	private static let recordingQualityDefaultsKey = "RecordingQuality"
+	
+	private var storedRecordingQuality: RecordingQuality {
+		RecordingQuality(rawValue: UserDefaults.standard.integer(forKey: ViewController.recordingQualityDefaultsKey)) ?? .hd720p
+	}
+	
+	private lazy var resolutionControl: UISegmentedControl = {
+		let resolutionControl = UISegmentedControl(items: RecordingQuality.allCases.map { $0.title })
+		resolutionControl.backgroundColor = UIColor.black.withAlphaComponent(0.3)
+		resolutionControl.selectedSegmentIndex = self.storedRecordingQuality.rawValue
+		resolutionControl.addTarget(self, action: #selector(ViewController.resolutionControlValueChanged(_:)), for: .valueChanged)
+		resolutionControl.translatesAutoresizingMaskIntoConstraints = false
+		return resolutionControl
+	}()
+	
+	@objc // Expose to Objective-C for use with #selector()
+	private func resolutionControlValueChanged(_ resolutionControl: UISegmentedControl) {
+		resolutionControl.isEnabled = false
+		
+		let quality = RecordingQuality(rawValue: resolutionControl.selectedSegmentIndex) ?? .hd720p
+		sessionQueue.async {
+			let didApply = self.setRecordingQuality(quality)
+			
+			DispatchQueue.main.async {
+				self.updateResolutionControlWithRecordingQuality()
+				self.updateRecordButtonWithRecordingState(self.isRecording)
+				
+				if !didApply {
+					let message = "此机型无法同时以 \(quality.title) 运行前后摄像头，已退回 720p"
+					let actions = [UIAlertAction(title: "好", style: .cancel, handler: nil)]
+					self.alert(title: Bundle.main.applicationName, message: message, actions: actions)
+				}
+			}
+		}
+	}
+	
+	// Must be called on the session queue
+	@discardableResult
+	private func setRecordingQuality(_ quality: RecordingQuality) -> Bool {
+		guard let frontCamera = frontCameraDeviceInput?.device,
+			let backCamera = backCameraDeviceInput?.device else {
+			return false
+		}
+		
+		session.beginConfiguration()
+		let isFrontCameraConfigured = setCaptureFormat(frontCamera, to: quality)
+		let isBackCameraConfigured = setCaptureFormat(backCamera, to: quality)
+		session.commitConfiguration()
+		
+		let isWithinBudget = session.hardwareCost <= 1.0 && session.systemPressureCost <= 1.0
+		if isFrontCameraConfigured && isBackCameraConfigured && isWithinBudget {
+			UserDefaults.standard.set(quality.rawValue, forKey: ViewController.recordingQualityDefaultsKey)
+			return true
+		}
+		
+		// Fall back to 720p for both cameras
+		session.beginConfiguration()
+		setCaptureFormat(frontCamera, to: .hd720p)
+		setCaptureFormat(backCamera, to: .hd720p)
+		session.commitConfiguration()
+		
+		UserDefaults.standard.set(RecordingQuality.hd720p.rawValue, forKey: ViewController.recordingQualityDefaultsKey)
+		return false
+	}
+	
+	private func updateResolutionControlWithRecordingQuality() {
+		resolutionControl.selectedSegmentIndex = storedRecordingQuality.rawValue
+	}
+	
+	/// Must be called on the session queue
+	@discardableResult
+	private func setCaptureFormat(_ camera: AVCaptureDevice, to quality: RecordingQuality) -> Bool {
+		/*
+		Pick the multi-cam supported format matching the quality that supports 30 fps and tops out at the lowest
+		frame rate, to keep the session's cost down. Lock the camera at 30 fps.
+		*/
+		let matchingFormats = camera.formats.filter { format in
+			format.isMultiCamSupported &&
+				CMVideoFormatDescriptionGetDimensions(format.formatDescription).width == quality.width &&
+				format.frameRateRange.contains(30)
+		}
+		guard let format = matchingFormats.min(by: { $0.frameRateRange.upperBound < $1.frameRateRange.upperBound }) else {
+			print("Could not find a multi-cam \(quality.width)p format for \(camera.localizedName)")
+			return false
+		}
+		
+		do {
+			try camera.lockForConfiguration()
+			camera.activeFormat = format
+			camera.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+			camera.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+			camera.unlockForConfiguration()
+			
+			return true
+		} catch {
+			print("Could not lock \(camera.localizedName) for configuration: \(error)")
+			return false
+		}
+	}
+	
+	// MARK: Recording Movies
+	
+	private var frontCameraMovieRecorder: MovieRecorder?
+	
+	private var backCameraMovieRecorder: MovieRecorder?
+	
+	private var backgroundRecordingID: UIBackgroundTaskIdentifier?
+	
+	@IBOutlet private var recordButton: UIButton!
+	
+	// Dimensions of the latest frame delivered by each camera. Only accessed on the data output queue.
+	private var frontCameraVideoDimensions = CMVideoDimensions()
+	
+	private var backCameraVideoDimensions = CMVideoDimensions()
+	
+	private let recordingFileDateFormatter: DateFormatter = {
+		let dateFormatter = DateFormatter()
+		dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+		dateFormatter.dateFormat = "yyyyMMdd_HHmmss"
+		return dateFormatter
+	}()
+	
+	private var isRecording: Bool {
+		backCameraMovieRecorder?.isRecording ?? false
+	}
+	
+	private func updateRecordButtonWithRecordingState(_ isRecording: Bool) {
+		let color = isRecording ? UIColor.red : UIColor.yellow
+		let title = isRecording ? "停止" : "录制"
+
+		recordButton.tintColor = color
+		recordButton.setTitleColor(color, for: .normal)
+		recordButton.setTitle(title, for: .normal)
+		recordButton.isEnabled = session.isRunning
+		
+		// The capture format can only change while not recording
+		resolutionControl.isEnabled = session.isRunning && !isRecording
+	}
+
+	@IBAction private func toggleMovieRecording(_ recordButton: UIButton) {
+		recordButton.isEnabled = false
+		
+		dataOutputQueue.async {
+			defer {
+				DispatchQueue.main.async {
+					self.updateRecordButtonWithRecordingState(self.isRecording)
+				}
+			}
+			
+			if self.isRecording {
+				self.stopRecordingAndSaveToPhotoLibrary()
+			} else {
+				self.startRecording()
+			}
+		}
+	}
+	
+	// Must be called on the data output queue
+	private func startRecording() {
+		if UIDevice.current.isMultitaskingSupported {
+			backgroundRecordingID = UIApplication.shared.beginBackgroundTask(expirationHandler: nil)
+		}
+		
+		let audioSettings = createAudioSettings()
+		let videoTransform = createVideoTransform()
+		let bitRate = storedRecordingQuality.bitRate
+		let recordingDate = recordingFileDateFormatter.string(from: Date())
+		
+		guard frontCameraVideoDimensions.width > 0,
+			backCameraVideoDimensions.width > 0,
+			let frontCameraMovieRecorder = makeMovieRecorder(camera: "front",
+															 videoDimensions: frontCameraVideoDimensions,
+															 bitRate: bitRate,
+															 audioSettings: audioSettings,
+															 videoTransform: videoTransform,
+															 recordingDate: recordingDate),
+			let backCameraMovieRecorder = makeMovieRecorder(camera: "back",
+															videoDimensions: backCameraVideoDimensions,
+															bitRate: bitRate,
+															audioSettings: audioSettings,
+															videoTransform: videoTransform,
+															recordingDate: recordingDate) else {
+			print("Could not start recording")
+			endRecordingBackgroundTask()
+			
+			DispatchQueue.main.async {
+				let message = "无法开始录制，请重试"
+				let actions = [UIAlertAction(title: "好", style: .cancel, handler: nil)]
+				self.alert(title: Bundle.main.applicationName, message: message, actions: actions)
+			}
+			return
+		}
+		
+		self.frontCameraMovieRecorder = frontCameraMovieRecorder
+		self.backCameraMovieRecorder = backCameraMovieRecorder
+		
+		frontCameraMovieRecorder.startRecording()
+		backCameraMovieRecorder.startRecording()
+	}
+	
+	private func makeMovieRecorder(camera: String, videoDimensions: CMVideoDimensions, bitRate: Int, audioSettings: [String: Any], videoTransform: CGAffineTransform, recordingDate: String) -> MovieRecorder? {
+		MovieRecorder(outputURL: createRecordingFileURL(recordingDate: recordingDate, camera: camera),
+					  audioSettings: audioSettings,
+					  videoSettings: createVideoSettings(dimensions: videoDimensions, bitRate: bitRate),
+					  videoTransform: videoTransform)
+	}
+	
+	// Finishes the recording so the movies saved so far don't end up with a gap
+	private func stopRecordingIfNecessary() {
+		dataOutputQueue.async {
+			if self.isRecording {
+				self.stopRecordingAndSaveToPhotoLibrary()
+			}
+		}
+	}
+	
+	// Must be called on the data output queue
+	private func stopRecordingAndSaveToPhotoLibrary() {
+		let group = DispatchGroup()
+		var recordedMovieURLs: [URL] = []
+		
+		for movieRecorder in [frontCameraMovieRecorder, backCameraMovieRecorder].compactMap({ $0 }) {
+			group.enter()
+			movieRecorder.stopRecording { movieURL in
+				DispatchQueue.main.async {
+					if let movieURL = movieURL {
+						recordedMovieURLs.append(movieURL)
+					}
+					group.leave()
+				}
+			}
+		}
+		
+		frontCameraMovieRecorder = nil
+		backCameraMovieRecorder = nil
+		
+		group.notify(queue: DispatchQueue.main) {
+			if recordedMovieURLs.isEmpty {
+				let message = "录像未能保存"
+				let actions = [UIAlertAction(title: "好", style: .cancel, handler: nil)]
+				self.alert(title: Bundle.main.applicationName, message: message, actions: actions)
+				
+				self.endRecordingBackgroundTask()
+			} else {
+				self.saveMoviesToPhotoLibrary(recordedMovieURLs)
+			}
+		}
+	}
+	
+	private func saveMoviesToPhotoLibrary(_ movieURLs: [URL]) {
+		PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+			guard status == .authorized else {
+				// Keep the movies in the app's Documents folder, which is visible in the Files app
+				self.moveMoviesToDocuments(movieURLs)
+				self.endRecordingBackgroundTask()
+				
+				DispatchQueue.main.async {
+					let message = "未获得相册权限，录像已保存到「文件」App → 我的 iPhone → \(Bundle.main.applicationName)"
+					let actions = [
+						UIAlertAction(title: "好", style: .cancel, handler: nil),
+						UIAlertAction(title: "设置", style: .`default`, handler: { _ in
+							if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+								UIApplication.shared.open(settingsURL, options: [:], completionHandler: nil)
+							}
+						})]
+					self.alert(title: Bundle.main.applicationName, message: message, actions: actions)
+				}
+				return
+			}
+			
+			PHPhotoLibrary.shared().performChanges({
+				for movieURL in movieURLs {
+					// Setting shouldMoveFile to true makes the photo library take the file instead of copying it
+					let options = PHAssetResourceCreationOptions()
+					options.shouldMoveFile = true
+					let creationRequest = PHAssetCreationRequest.forAsset()
+					creationRequest.addResource(with: .video, fileURL: movieURL, options: options)
+				}
+			}, completionHandler: { success, error in
+				if success {
+					// Clean up any movie the photo library didn't move
+					self.removeMoviesIfNeeded(movieURLs)
+				} else {
+					print("\(Bundle.main.applicationName) couldn't save the movies to the photo library: \(String(describing: error))")
+					self.moveMoviesToDocuments(movieURLs)
+					
+					DispatchQueue.main.async {
+						let message = "录像保存到相册失败，已转存到「文件」App → 我的 iPhone → \(Bundle.main.applicationName)"
+						let actions = [UIAlertAction(title: "好", style: .cancel, handler: nil)]
+						self.alert(title: Bundle.main.applicationName, message: message, actions: actions)
+					}
+				}
+				
+				self.endRecordingBackgroundTask()
+			})
+		}
+	}
+	
+	private func moveMoviesToDocuments(_ movieURLs: [URL]) {
+		guard let documentsDirectory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+			return
+		}
+		
+		for movieURL in movieURLs {
+			do {
+				try FileManager.default.moveItem(at: movieURL, to: documentsDirectory.appendingPathComponent(movieURL.lastPathComponent))
+			} catch {
+				print("Could not move \(movieURL.lastPathComponent) to the Documents folder: \(error)")
+			}
+		}
+	}
+	
+	private func removeMoviesIfNeeded(_ movieURLs: [URL]) {
+		for movieURL in movieURLs where FileManager.default.fileExists(atPath: movieURL.path) {
+			try? FileManager.default.removeItem(at: movieURL)
+		}
+	}
+	
+	private func endRecordingBackgroundTask() {
+		if let currentBackgroundRecordingID = backgroundRecordingID {
+			backgroundRecordingID = UIBackgroundTaskIdentifier.invalid
+			
+			if currentBackgroundRecordingID != UIBackgroundTaskIdentifier.invalid {
+				UIApplication.shared.endBackgroundTask(currentBackgroundRecordingID)
+			}
+		}
+	}
+	
+	private func createAudioSettings() -> [String: Any] {
+		let defaultAudioSettings: [String: Any] = [
+			AVFormatIDKey: kAudioFormatMPEG4AAC,
+			AVNumberOfChannelsKey: 1,
+			AVSampleRateKey: 44_100,
+			AVEncoderBitRateKey: 64_000]
+		
+		return microphoneAudioDataOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mp4) as? [String: Any] ?? defaultAudioSettings
+	}
+	
+	private func createVideoSettings(dimensions: CMVideoDimensions, bitRate: Int) -> [String: Any] {
+		let compressionProperties: [String: Any] = [
+			AVVideoAverageBitRateKey: bitRate,
+			AVVideoExpectedSourceFrameRateKey: 30,
+			AVVideoProfileLevelKey: AVVideoProfileLevelH265MainAutoLevel]
+		
+		return [AVVideoCodecKey: AVVideoCodecType.hevc,
+				AVVideoWidthKey: Int(dimensions.width),
+				AVVideoHeightKey: Int(dimensions.height),
+				AVVideoCompressionPropertiesKey: compressionProperties]
+	}
+	
+	private func createVideoTransform() -> CGAffineTransform {
+		let deviceOrientation = UIDevice.current.orientation
+		let videoOrientation = AVCaptureVideoOrientation(deviceOrientation: deviceOrientation) ?? .portrait
+		
+		/*
+		Compute the transform from the cameras' video orientation to the device's orientation. The front camera
+		delivers mirrored frames, so the same transform applies to the movies of both cameras.
+		*/
+		return backCameraVideoDataOutput.connection(with: .video)?.videoOrientationTransform(relativeTo: videoOrientation) ?? .identity
+	}
+	
+	private func createRecordingFileURL(recordingDate: String, camera: String) -> URL {
+		// Movies of the same recording share the date in their file name, so they are easy to pair up
+		URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("DualCam_\(recordingDate)_\(camera).mp4")
+	}
+	
+	func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+		if output === backCameraVideoDataOutput {
+			backCameraVideoDimensions = videoDimensions(of: sampleBuffer)
+			backCameraMovieRecorder?.recordVideo(sampleBuffer: sampleBuffer)
+		} else if output === frontCameraVideoDataOutput {
+			frontCameraVideoDimensions = videoDimensions(of: sampleBuffer)
+			frontCameraMovieRecorder?.recordVideo(sampleBuffer: sampleBuffer)
+		} else if output === microphoneAudioDataOutput {
+			// Both movies get the same audio
+			frontCameraMovieRecorder?.recordAudio(sampleBuffer: sampleBuffer)
+			backCameraMovieRecorder?.recordAudio(sampleBuffer: sampleBuffer)
+		}
+	}
+	
+	private func videoDimensions(of sampleBuffer: CMSampleBuffer) -> CMVideoDimensions {
+		guard let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer) else {
+			return CMVideoDimensions()
+		}
+		
+		return CMVideoFormatDescriptionGetDimensions(formatDescription)
+	}
+	
+	// MARK: - Session Cost Check
+	
+	struct ExceededCaptureSessionCosts: OptionSet {
+		let rawValue: Int
+		
+		static let systemPressureCost = ExceededCaptureSessionCosts(rawValue: 1 << 0)
+		static let hardwareCost = ExceededCaptureSessionCosts(rawValue: 1 << 1)
+	}
+
+	func checkSystemCost() {
+		var exceededSessionCosts: ExceededCaptureSessionCosts = []
+		
+		if session.systemPressureCost > 1.0 {
+			exceededSessionCosts.insert(.systemPressureCost)
+		}
+		
+		if session.hardwareCost > 1.0 {
+			exceededSessionCosts.insert(.hardwareCost)
+		}
+		
+		switch exceededSessionCosts {
+			
+		case .systemPressureCost:
+			// Choice #1: Reduce front camera resolution
+			if reduceResolutionForCamera(.front) {
+				checkSystemCost()
+			}
+				
+			// Choice 2: Reduce the number of video input ports
+			else if reduceVideoInputPorts() {
+				checkSystemCost()
+			}
+				
+			// Choice #3: Reduce back camera resolution
+			else if reduceResolutionForCamera(.back) {
+				checkSystemCost()
+			}
+				
+			// Choice #4: Reduce front camera frame rate
+			else if reduceFrameRateForCamera(.front) {
+				checkSystemCost()
+			}
+				
+			// Choice #5: Reduce frame rate of back camera
+			else if reduceFrameRateForCamera(.back) {
+				checkSystemCost()
+			} else {
+				print("Unable to further reduce session cost.")
+			}
+			
+		case .hardwareCost:
+			// Choice #1: Reduce front camera resolution
+			if reduceResolutionForCamera(.front) {
+				checkSystemCost()
+			}
+				
+			// Choice 2: Reduce back camera resolution
+			else if reduceResolutionForCamera(.back) {
+				checkSystemCost()
+			}
+				
+			// Choice #3: Reduce front camera frame rate
+			else if reduceFrameRateForCamera(.front) {
+				checkSystemCost()
+			}
+				
+			// Choice #4: Reduce back camera frame rate
+			else if reduceFrameRateForCamera(.back) {
+				checkSystemCost()
+			} else {
+				print("Unable to further reduce session cost.")
+			}
+			
+		case [.systemPressureCost, .hardwareCost]:
+			// Choice #1: Reduce front camera resolution
+			if reduceResolutionForCamera(.front) {
+				checkSystemCost()
+			}
+				
+			// Choice #2: Reduce back camera resolution
+			else if reduceResolutionForCamera(.back) {
+				checkSystemCost()
+			}
+				
+			// Choice #3: Reduce front camera frame rate
+			else if reduceFrameRateForCamera(.front) {
+				checkSystemCost()
+			}
+				
+			// Choice #4: Reduce back camera frame rate
+			else if reduceFrameRateForCamera(.back) {
+				checkSystemCost()
+			} else {
+				print("Unable to further reduce session cost.")
+			}
+			
+		default:
+			break
+		}
+	}
+	
+	func reduceResolutionForCamera(_ position: AVCaptureDevice.Position) -> Bool {
+		for connection in session.connections {
+			for inputPort in connection.inputPorts {
+				if inputPort.mediaType == .video && inputPort.sourceDevicePosition == position {
+					guard let videoDeviceInput: AVCaptureDeviceInput = inputPort.input as? AVCaptureDeviceInput else {
+						return false
+					}
+					
+					var dims: CMVideoDimensions
+					
+					var width: Int32
+					var height: Int32
+					var activeWidth: Int32
+					var activeHeight: Int32
+					
+					dims = CMVideoFormatDescriptionGetDimensions(videoDeviceInput.device.activeFormat.formatDescription)
+					activeWidth = dims.width
+					activeHeight = dims.height
+					
+					if ( activeHeight <= 480 ) && ( activeWidth <= 640 ) {
+						return false
+					}
+					
+					let formats = videoDeviceInput.device.formats
+					if let formatIndex = formats.firstIndex(of: videoDeviceInput.device.activeFormat) {
+						
+						for index in (0..<formatIndex).reversed() {
+							let format = videoDeviceInput.device.formats[index]
+							if format.isMultiCamSupported {
+								dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+								width = dims.width
+								height = dims.height
+								
+								if width < activeWidth || height < activeHeight {
+									do {
+										try videoDeviceInput.device.lockForConfiguration()
+										videoDeviceInput.device.activeFormat = format
+										
+										videoDeviceInput.device.unlockForConfiguration()
+										
+										print("reduced width = \(width), reduced height = \(height)")
+										
+										return true
+									} catch {
+										print("Could not lock device for configuration: \(error)")
+										
+										return false
+									}
+									
+								} else {
+									continue
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		
+		return false
+	}
+
+	func reduceFrameRateForCamera(_ position: AVCaptureDevice.Position) -> Bool {
+		for connection in session.connections {
+			for inputPort in connection.inputPorts {
+				
+				if inputPort.mediaType == .video && inputPort.sourceDevicePosition == position {
+					guard let videoDeviceInput: AVCaptureDeviceInput = inputPort.input as? AVCaptureDeviceInput else {
+						return false
+					}
+					let activeMinFrameDuration = videoDeviceInput.device.activeVideoMinFrameDuration
+					var activeMaxFrameRate: Double = Double(activeMinFrameDuration.timescale) / Double(activeMinFrameDuration.value)
+					activeMaxFrameRate -= 10.0
+					
+					// Cap the device frame rate to this new max, never allowing it to go below 15 fps
+					if activeMaxFrameRate >= 15.0 {
+						do {
+							try videoDeviceInput.device.lockForConfiguration()
+							videoDeviceInput.videoMinFrameDurationOverride = CMTimeMake(value: 1, timescale: Int32(activeMaxFrameRate))
+							
+							videoDeviceInput.device.unlockForConfiguration()
+							
+							print("reduced fps = \(activeMaxFrameRate)")
+							
+							return true
+						} catch {
+							print("Could not lock device for configuration: \(error)")
+							return false
+						}
+					} else {
+						return false
+					}
+				}
+			}
+		}
+		
+		return false
+	}
+
+	func reduceVideoInputPorts () -> Bool {
+		var newConnection: AVCaptureConnection
+		var result = false
+		
+		for connection in session.connections {
+			for inputPort in connection.inputPorts where inputPort.sourceDeviceType == .builtInDualCamera {
+				print("Changing input from dual to single camera")
+				
+				guard let videoDeviceInput: AVCaptureDeviceInput = inputPort.input as? AVCaptureDeviceInput,
+					let wideCameraPort: AVCaptureInput.Port = videoDeviceInput.ports(for: .video,
+																					 sourceDeviceType: .builtInWideAngleCamera,
+																					 sourceDevicePosition: videoDeviceInput.device.position).first else {
+																						return false
+				}
+				
+				if let previewLayer = connection.videoPreviewLayer {
+					newConnection = AVCaptureConnection(inputPort: wideCameraPort, videoPreviewLayer: previewLayer)
+				} else if let savedOutput = connection.output {
+					newConnection = AVCaptureConnection(inputPorts: [wideCameraPort], output: savedOutput)
+				} else {
+					continue
+				}
+				session.beginConfiguration()
+				
+				session.removeConnection(connection)
+				
+				if session.canAddConnection(newConnection) {
+					session.addConnection(newConnection)
+					
+					session.commitConfiguration()
+					result = true
+				} else {
+					print("Could not add new connection to the session")
+					session.commitConfiguration()
+					return false
+				}
+			}
+		}
+		return result
+	}
+	
+	private func setRecommendedFrameRateRangeForPressureState(_ systemPressureState: AVCaptureDevice.SystemPressureState) {
+		// The frame rates used here are for demonstrative purposes only for this app.
+		// Your frame rate throttling may be different depending on your app's camera configuration.
+		let pressureLevel = systemPressureState.level
+		if pressureLevel == .serious || pressureLevel == .critical {
+			if !isRecording {
+				do {
+					try self.backCameraDeviceInput?.device.lockForConfiguration()
+					
+					print("WARNING: Reached elevated system pressure level: \(pressureLevel). Throttling frame rate.")
+					
+					self.backCameraDeviceInput?.device.activeVideoMinFrameDuration = CMTimeMake(value: 1, timescale: 20 )
+					self.backCameraDeviceInput?.device.activeVideoMaxFrameDuration = CMTimeMake(value: 1, timescale: 15 )
+					
+					self.backCameraDeviceInput?.device.unlockForConfiguration()
+				} catch {
+					print("Could not lock device for configuration: \(error)")
+				}
+			}
+		} else if pressureLevel == .shutdown {
+			print("Session stopped running due to system pressure level.")
+		}
+	}
+}
+
+extension AVCaptureDevice.Format {
+	/// The range of frame rates the format supports, spanning all of its individual frame rate ranges
+	var frameRateRange: ClosedRange<Double> {
+		let minFrameRates = videoSupportedFrameRateRanges.map { Double($0.minFrameRate) }
+		let maxFrameRates = videoSupportedFrameRateRanges.map { Double($0.maxFrameRate) }
+		
+		return (minFrameRates.min() ?? 0)...(maxFrameRates.max() ?? 0)
+	}
+}
