@@ -82,6 +82,26 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 		
 		// Keep the screen awake
 		UIApplication.shared.isIdleTimerDisabled = true
+		
+		// The PiP preview is draggable, but it must never cover the recording
+		// controls. See "PiP Preview Positioning" below.
+		installPiPPanGesture()
+		bringControlsToFront()
+	}
+	
+	override func viewDidLayoutSubviews() {
+		super.viewDidLayoutSubviews()
+		
+		// Auto Layout has now resolved the preview frames. On first layout (and
+		// after any size change) place the PiP clear of the bottom control band.
+		if lastLayoutSize != view.bounds.size {
+			lastLayoutSize = view.bounds.size
+			hasAppliedInitialPiPPosition = false
+		}
+		guard !hasAppliedInitialPiPPosition else { return }
+		applyDefaultPiPPosition(animated: false)
+		hasAppliedInitialPiPPosition = true
+		bringControlsToFront()
 	}
 	
 	override func viewWillAppear(_ animated: Bool) {
@@ -213,6 +233,13 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 	
 	@objc // Expose to Objective-C for use with #selector()
 	private func togglePiP() {
+		// The PiP offset is purely presentational. Reset it before swapping the
+		// constraint sets so the new PiP starts from its storyboard position.
+		frontCameraVideoPreviewView.transform = .identity
+		backCameraVideoPreviewView.transform = .identity
+		pipTranslation = .zero
+		hasAppliedInitialPiPPosition = false
+		
 		// Disable animations so the views move immediately
 		CATransaction.begin()
 		UIView.setAnimationsEnabled(false)
@@ -233,6 +260,168 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 		CATransaction.commit()
 		UIView.setAnimationsEnabled(true)
 		CATransaction.setDisableActions(false)
+		
+		installPiPPanGesture()
+		view.layoutIfNeeded()
+		applyDefaultPiPPosition(animated: false)
+		hasAppliedInitialPiPPosition = true
+		bringControlsToFront()
+	}
+	
+	// MARK: - PiP Preview Positioning (display only)
+	
+	/*
+	IMPORTANT: Everything in this section only changes UIView geometry (a
+	translation transform on the small preview view). It never touches the
+	AVCaptureSession, any AVCaptureConnection, AVCaptureVideoDataOutput,
+	videoSettings, or the CMSampleBuffers handed to MovieRecorder.
+	
+	Recording comes from the two AVCaptureVideoDataOutputs via
+	captureOutput(_:didOutput:from:); the preview layers are separate
+	AVCaptureConnections used only for on-screen display. Therefore dragging,
+	swapping or repositioning the PiP cannot change the content, composition or
+	dimensions of either saved movie.
+	*/
+	
+	/// The preview currently shown as the small picture-in-picture view.
+	private var pipPreviewView: PreviewView {
+		pipDevicePosition == .front ? frontCameraVideoPreviewView : backCameraVideoPreviewView
+	}
+	
+	/// The full-screen preview whose frame defines where the PiP may move.
+	private var fullscreenPreviewView: PreviewView {
+		pipDevicePosition == .front ? backCameraVideoPreviewView : frontCameraVideoPreviewView
+	}
+	
+	/// Current display-only offset of the PiP view.
+	private var pipTranslation: CGPoint = .zero
+	
+	/// Offset captured when a drag begins, so the gesture stays relative.
+	private var panStartTranslation: CGPoint = .zero
+	
+	private var hasAppliedInitialPiPPosition = false
+	private var lastLayoutSize: CGSize = .zero
+	
+	private let pipEdgeInset: CGFloat = 12
+	private let pipControlSpacing: CGFloat = 16
+	private let topControlsBandHeight: CGFloat = 56
+	private let bottomControlsBandHeight: CGFloat = 116
+	
+	private lazy var pipPanGesture: UIPanGestureRecognizer = {
+		let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePiPPan(_:)))
+		pan.maximumNumberOfTouches = 1
+		return pan
+	}()
+	
+	/// Attach the drag gesture only to whichever preview is currently the PiP.
+	/// The full-screen preview keeps no gesture so the double-tap swap still works.
+	private func installPiPPanGesture() {
+		let target = pipPreviewView
+		if pipPanGesture.view !== target {
+			pipPanGesture.view?.removeGestureRecognizer(pipPanGesture)
+			target.addGestureRecognizer(pipPanGesture)
+		}
+		target.isUserInteractionEnabled = true
+	}
+	
+	/// Keep every control above both previews so the shutter and pause button
+	/// stay visible and tappable even if the PiP is dragged near the bottom.
+	private func bringControlsToFront() {
+		view.bringSubviewToFront(recordButton)
+		view.bringSubviewToFront(resolutionControl)
+		view.bringSubviewToFront(durationView)
+		view.bringSubviewToFront(pauseButton)
+		view.bringSubviewToFront(cameraUnavailableLabel)
+		view.bringSubviewToFront(resumeButton)
+	}
+	
+	@objc private func handlePiPPan(_ gesture: UIPanGestureRecognizer) {
+		guard gesture.view === pipPreviewView else { return }
+		
+		switch gesture.state {
+		case .began:
+			panStartTranslation = pipTranslation
+		case .changed:
+			let movement = gesture.translation(in: view)
+			let proposed = CGPoint(x: panStartTranslation.x + movement.x,
+								   y: panStartTranslation.y + movement.y)
+			applyPiPTranslation(clampPiPTranslation(proposed), animated: false)
+		case .ended, .cancelled:
+			applyPiPTranslation(clampPiPTranslation(pipTranslation), animated: true)
+		default:
+			break
+		}
+	}
+	
+	/// The PiP frame with no translation applied. `center` is not affected by
+	/// `transform`, so this stays stable while the view is being dragged.
+	private var identityPiPFrame: CGRect {
+		let pip = pipPreviewView
+		let size = pip.bounds.size
+		return CGRect(x: pip.center.x - size.width / 2,
+					  y: pip.center.y - size.height / 2,
+					  width: size.width,
+					  height: size.height)
+	}
+	
+	/// Allowed range for the PiP's top-left corner, in the root view's coordinates.
+	/// The vertical range excludes the top HUD band and the bottom control band;
+	/// those bands are derived from the full-screen preview's frame rather than
+	/// the buttons' animated positions, so starting a recording never makes the
+	/// PiP jump around.
+	private func allowedPiPOriginBounds() -> CGRect {
+		let container = fullscreenPreviewView.frame
+		let base = identityPiPFrame
+		let minX = container.minX + pipEdgeInset
+		let maxX = container.maxX - pipEdgeInset - base.width
+		let minY = container.minY + topControlsBandHeight + pipControlSpacing
+		let maxY = container.maxY - bottomControlsBandHeight - pipControlSpacing - base.height
+		return CGRect(x: minX,
+					  y: minY,
+					  width: max(0, maxX - minX),
+					  height: max(0, maxY - minY))
+	}
+	
+	private func clampPiPTranslation(_ translation: CGPoint) -> CGPoint {
+		let base = identityPiPFrame
+		let allowed = allowedPiPOriginBounds()
+		
+		let minTX = allowed.minX - base.minX
+		let maxTX = allowed.maxX - base.minX
+		let minTY = allowed.minY - base.minY
+		let maxTY = allowed.maxY - base.minY
+		
+		func clamp(_ value: CGFloat, _ lower: CGFloat, _ upper: CGFloat) -> CGFloat {
+			guard lower <= upper else { return (lower + upper) / 2 }
+			return min(max(value, lower), upper)
+		}
+		
+		return CGPoint(x: clamp(translation.x, minTX, maxTX),
+					   y: clamp(translation.y, minTY, maxTY))
+	}
+	
+	private func applyPiPTranslation(_ translation: CGPoint, animated: Bool) {
+		pipTranslation = translation
+		let transform = CGAffineTransform(translationX: translation.x, y: translation.y)
+		let pip = pipPreviewView
+		if animated {
+			UIView.animate(withDuration: 0.22, delay: 0,
+						   options: [.allowUserInteraction, .beginFromCurrentState]) {
+				pip.transform = transform
+			}
+		} else {
+			pip.transform = transform
+		}
+	}
+	
+	/// Default spot: bottom-right of the full-screen preview, lifted just above
+	/// the control band so the shutter and pause button are never covered.
+	private func applyDefaultPiPPosition(animated: Bool) {
+		let base = identityPiPFrame
+		let allowed = allowedPiPOriginBounds()
+		let desired = CGPoint(x: allowed.maxX - base.minX,
+							  y: allowed.maxY - base.minY)
+		applyPiPTranslation(clampPiPTranslation(desired), animated: animated)
 	}
 	
 	// MARK: Capture Session Management
@@ -1724,6 +1913,11 @@ final class ShutterButton: UIButton {
 		
 		applyInnerShape(animated: false)
 		applyEnabledAppearance()
+	}
+	
+	/// Enlarge the hit target slightly so the shutter stays easy to tap.
+	override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+		return bounds.insetBy(dx: -6, dy: -6).contains(point)
 	}
 	
 	override func layoutSubviews() {

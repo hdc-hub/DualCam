@@ -30,6 +30,8 @@
 - **中断自动收尾**：来电、退后台、会话中断时自动保存已录内容，不产生损坏文件
 - **相册权限回退**：未授予相册写入权限时，视频转存到「文件」App → 我的 iPhone → 双摄同录，不丢失
 - **「双镜取景」应用图标**：主镜头环 + 右下前摄小环 + 中心录制红点，已加入工程并生效，详见 [图标设计方案.md](图标设计方案.md)
+- **画中画小窗可自由拖动**：当前处于小窗状态的预览（默认前摄，双击交换后为后摄）可在主画面内拖动；系统自动约束在画面内，并避开底部快门 / 暂停按钮与顶部时长 HUD。默认位置已抬到控制区上方，按钮始终清晰可见、可正常点击
+- **拖动不影响录制结果**：拖动只改变预览视图的显示位置（`UIView.transform`），不触碰采集会话、连接、输出或样本缓冲；无论小窗移到哪里，保存的两路视频在画面内容、构图与尺寸上完全一致
 
 ---
 
@@ -139,7 +141,8 @@ xcrun devicectl device process launch --device <DEVICE_UDID> \
 | 底部**快门按钮** | 开始录制（白环红点 → 红色圆角方块）；再次点击停止 |
 | 快门左侧**暂停按钮** | 暂停（`pause.fill` → `play.fill`），计时冻结；再点恢复，继续累计 |
 | 顶部**时长胶囊** | 录制中显示 `mm:ss`，按秒更新，暂停时冻结 |
-| **双击画面** | 交换前后摄像头大小窗位置 |
+| **双击画面** | 交换前后摄像头大小窗位置（交换后新的小窗仍可拖动，并回到默认安全位置） |
+| **拖动小窗** | 在当前主画面内移动画中画预览；自动避让底部控制按钮与顶部 HUD，**不影响保存的视频** |
 | 停止后 | 相册出现 2 个同名前缀视频；成功后浮出「视频已保存到相册」轻提示 |
 
 **产物位置**：系统相册；若相册权限被拒，则落在「文件」App → 我的 iPhone → **双摄同录**（`UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace` 已开启，可通过 Finder / iTunes 文件共享取出）。
@@ -187,6 +190,15 @@ xcrun devicectl device process launch --device <DEVICE_UDID> \
 - 预览用两个独立的 `AVCaptureVideoPreviewLayer`，不做画中画合成
 - 暂停恢复：`MovieRecorder` 的 `isPaused` 丢弃样本，`timeOffset` + `CMSampleBufferCreateCopyWithNewTiming` 对 PTS/DTS 做重映射，两路共用同一 offset 保证音画同步
 
+**预览与录制是两条独立链路**（这是小窗可自由拖动的架构前提）：
+
+| 链路 | 来源 | 去向 |
+|---|---|---|
+| 录制 | 两个 `AVCaptureVideoDataOutput` → `captureOutput(_:didOutput:from:)` 的 `CMSampleBuffer` | 各写入一个 `MovieRecorder`（MP4） |
+| 预览 | 两个 `AVCaptureVideoPreviewLayer`，各自独立的 `AVCaptureConnection` | 仅用于屏幕显示 |
+
+小窗拖动只修改预览 `UIView` 的 `transform`（显示层几何），不修改任何 `AVCaptureSession` / `AVCaptureConnection` / `AVCaptureVideoDataOutput` / `videoSettings`，也不参与画中画合成。因此录制尺寸仍由 720p / 1080p 采集格式决定，与小窗位置、大小、是否交换完全无关。
+
 ---
 
 ## 六、注意事项与已知限制
@@ -198,9 +210,10 @@ xcrun devicectl device process launch --device <DEVICE_UDID> \
 5. **性能与发热** —— 双摄同录功耗明显高于普通录制，属正常现象；系统压力过大时自动降帧（15–20 fps）。
 6. **仅竖屏** —— 界面方向按官方示例逻辑处理，竖持录制最稳。
 7. **暂停行为** —— 暂停时预览不中断、仅停止写盘与计时；恢复后时间轴自动对齐，因此暂停区间不会在成品中留下静音或冻结画面。
-8. **构建状态** —— 整理后副本已用 Xcode 27 完整签名构建验证：**BUILD SUCCEEDED**。仅 4 个无害源码警告（`videoOrientation` deprecated ×3、Switch exhaustive ×1）与 1 条 AppIntents 工具链提示（工程未使用该框架，可忽略）；App icon 相关警告已通过 Single Size 配置清零，产物 `MinimumOSVersion = 17.0`、`CFBundleIconName = AppIcon`、`UISceneDelegateClassName = AVMultiCamPiP.SceneDelegate` 均已确认。
-9. **隐私** —— App 不联网、不上传、无埋点；所有视频仅存本机相册或本机「文件」App。
-10. **系统相机「双拍」** 仅 iPhone 17 系列支持，本 App 是旧机型实现同类功能的途径。
+8. **小窗拖动只影响预览** —— 画中画小窗可在主画面内自由拖动，但底部控制按钮区与顶部 HUD 区是自动避让的禁区，按钮始终可见可点；录制内容与尺寸完全不受拖动影响（见 5.3）。双击交换大小窗后，新小窗回到默认安全位置并重新可拖动。
+9. **构建状态** —— 整理后副本已用 Xcode 27 完整签名构建验证：**BUILD SUCCEEDED**；小窗拖动改动后再次构建同样通过。仅 4 个无害源码警告（`videoOrientation` deprecated ×3、Switch exhaustive ×1）与 1 条 AppIntents 工具链提示（工程未使用该框架，可忽略）；App icon 相关警告已通过 Single Size 配置清零，产物 `MinimumOSVersion = 17.0`、`CFBundleIconName = AppIcon`、`UISceneDelegateClassName = AVMultiCamPiP.SceneDelegate` 均已确认。
+10. **隐私** —— App 不联网、不上传、无埋点；所有视频仅存本机相册或本机「文件」App。
+11. **系统相机「双拍」** 仅 iPhone 17 系列支持，本 App 是旧机型实现同类功能的途径。
 
 ---
 
@@ -212,7 +225,7 @@ xcrun devicectl device process launch --device <DEVICE_UDID> \
 | 分支 | `main`，与 `origin/main` 同步 |
 | 认证 | SSH（`gh` 已登录，SSH key 归属 hdc-hub；HTTPS 无凭据助手，故用 SSH） |
 | 提交身份 | 仅仓库内配置为 `Mr-loster` / noreply 邮箱，避免公开仓库泄露个人信息 |
-| 提交历史 | 保留原仓库 8 个提交，另有 1 个「整理项目结构」提交 |
+| 提交历史 | 保留原仓库 8 个提交，后续整理、文档与小窗拖动改动持续追加提交 |
 
 ```bash
 git status                       # 查看改动
