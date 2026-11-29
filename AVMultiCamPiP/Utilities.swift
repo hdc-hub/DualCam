@@ -81,7 +81,7 @@ extension AVCaptureConnection {
 	}
 }
 
-extension AVCaptureSession.InterruptionReason: CustomStringConvertible {
+extension AVCaptureSession.InterruptionReason: @retroactive CustomStringConvertible {
 	public var description: String {
 		var descriptionString = ""
 		

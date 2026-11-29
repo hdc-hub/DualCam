@@ -1022,14 +1022,17 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 			AVSampleRateKey: 44_100,
 			AVEncoderBitRateKey: 64_000]
 		
-		return microphoneAudioDataOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mp4) as? [String: Any] ?? defaultAudioSettings
+		return microphoneAudioDataOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mp4) ?? defaultAudioSettings
 	}
-	
+
 	private func createVideoSettings(dimensions: CMVideoDimensions, bitRate: Int) -> [String: Any] {
+		/*
+		Omitting the profile level lets the HEVC encoder pick one automatically, which is also portable across
+		SDK versions: the AVVideoProfileLevelH265MainAutoLevel constant is no longer exposed to Swift.
+		*/
 		let compressionProperties: [String: Any] = [
 			AVVideoAverageBitRateKey: bitRate,
-			AVVideoExpectedSourceFrameRateKey: 30,
-			AVVideoProfileLevelKey: AVVideoProfileLevelH265MainAutoLevel]
+			AVVideoExpectedSourceFrameRateKey: 30]
 		
 		return [AVVideoCodecKey: AVVideoCodecType.hevc,
 				AVVideoWidthKey: Int(dimensions.width),
