@@ -696,6 +696,43 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 		self.present(alertController, animated: true, completion: nil)
 	}
 	
+	/// A lightweight, non-blocking HUD shown after the movies land in the photo library.
+	/// It sits just above the shutter so it stays in the user's field of view without
+	/// covering the previews, and replaces any earlier HUD instead of stacking.
+	private func showSaveToast(_ message: String) {
+		view.viewWithTag(SaveToastView.viewTag)?.removeFromSuperview()
+		
+		let toast = SaveToastView(message: message)
+		toast.translatesAutoresizingMaskIntoConstraints = false
+		toast.alpha = 0
+		view.addSubview(toast)
+		
+		NSLayoutConstraint.activate([
+			toast.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+			toast.bottomAnchor.constraint(equalTo: recordButton.topAnchor, constant: -18),
+			toast.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 24),
+			toast.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -24)
+		])
+		
+		view.layoutIfNeeded()
+		toast.transform = CGAffineTransform(translationX: 0, y: 10).scaledBy(x: 0.96, y: 0.96)
+		
+		UIView.animate(withDuration: 0.35, delay: 0, usingSpringWithDamping: 0.8,
+					   initialSpringVelocity: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+			toast.alpha = 1
+			toast.transform = .identity
+		}
+		
+		UIView.animate(withDuration: 0.28, delay: 2.2, options: [.allowUserInteraction]) {
+			toast.alpha = 0
+			toast.transform = CGAffineTransform(translationX: 0, y: -6)
+		} completion: { _ in
+			toast.removeFromSuperview()
+		}
+		
+		UINotificationFeedbackGenerator().notificationOccurred(.success)
+	}
+	
 	// MARK: Recording Quality
 	
 	/// A resolution both cameras record at. Both cameras always fit in the multi-cam session's hardware budget at 720p.
@@ -835,7 +872,7 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 	
 	private var backgroundRecordingID: UIBackgroundTaskIdentifier?
 	
-	@IBOutlet private var recordButton: UIButton!
+	@IBOutlet private var recordButton: ShutterButton!
 	
 	// Dimensions of the latest frame delivered by each camera. Only accessed on the data output queue.
 	private var frontCameraVideoDimensions = CMVideoDimensions()
@@ -854,12 +891,9 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 	}
 	
 	private func updateRecordButtonWithRecordingState(_ isRecording: Bool) {
-		let color = isRecording ? UIColor.red : UIColor.yellow
-		let title = isRecording ? "停止" : "录制"
-
-		recordButton.tintColor = color
-		recordButton.setTitleColor(color, for: .normal)
-		recordButton.setTitle(title, for: .normal)
+		// The shutter is a shape, not a label: a red circle means ready, a red
+		// rounded square means recording. The button owns the animated transition.
+		recordButton.isRecording = isRecording
 		recordButton.isEnabled = session.isRunning
 		
 		// The capture format can only change while not recording
@@ -867,6 +901,7 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 	}
 
 	@IBAction private func toggleMovieRecording(_ recordButton: UIButton) {
+		UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 		recordButton.isEnabled = false
 		
 		dataOutputQueue.async {
@@ -877,7 +912,7 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 			}
 			
 			if self.isRecording {
-				self.stopRecordingAndSaveToPhotoLibrary()
+				self.stopRecordingAndSaveToPhotoLibrary(showSaveConfirmation: true)
 			} else {
 				self.startRecording()
 			}
@@ -943,8 +978,10 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 		}
 	}
 	
-	// Must be called on the data output queue
-	private func stopRecordingAndSaveToPhotoLibrary() {
+	// Must be called on the data output queue.
+	// showSaveConfirmation is true only when the user explicitly taps Stop: automatic
+	// stops (backgrounding, interruptions) shouldn't surface a HUD nobody can see.
+	private func stopRecordingAndSaveToPhotoLibrary(showSaveConfirmation: Bool = false) {
 		let group = DispatchGroup()
 		var recordedMovieURLs: [URL] = []
 		
@@ -971,12 +1008,12 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 				
 				self.endRecordingBackgroundTask()
 			} else {
-				self.saveMoviesToPhotoLibrary(recordedMovieURLs)
+				self.saveMoviesToPhotoLibrary(recordedMovieURLs, showSaveConfirmation: showSaveConfirmation)
 			}
 		}
 	}
 	
-	private func saveMoviesToPhotoLibrary(_ movieURLs: [URL]) {
+	private func saveMoviesToPhotoLibrary(_ movieURLs: [URL], showSaveConfirmation: Bool) {
 		PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
 			guard status == .authorized else {
 				// Keep the movies in the app's Documents folder, which is visible in the Files app
@@ -1009,6 +1046,14 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 				if success {
 					// Clean up any movie the photo library didn't move
 					self.removeMoviesIfNeeded(movieURLs)
+					
+					// The HUD appears only after both movies are actually in the library,
+					// never at the instant Stop is tapped.
+					if showSaveConfirmation {
+						DispatchQueue.main.async {
+							self.showSaveToast("视频已保存到相册")
+						}
+					}
 				} else {
 					print("\(Bundle.main.applicationName) couldn't save the movies to the photo library: \(String(describing: error))")
 					self.moveMoviesToDocuments(movieURLs)
@@ -1391,5 +1436,202 @@ extension AVCaptureDevice.Format {
 		let maxFrameRates = videoSupportedFrameRateRanges.map { Double($0.maxFrameRate) }
 		
 		return (minFrameRates.min() ?? 0)...(maxFrameRates.max() ?? 0)
+	}
+}
+
+// MARK: - Shutter Button
+
+/// An iOS Camera-style shutter: a white outer ring with a red inner shape.
+/// A circle means "ready to record", a rounded square means "recording / stop".
+/// Pure geometry, no text and no image assets, so it stays crisp at any size.
+/// Must remain internal (not private) so Interface Builder can resolve the class at runtime.
+final class ShutterButton: UIButton {
+	
+	var isRecording = false {
+		didSet {
+			guard isRecording != oldValue else { return }
+			applyInnerShape(animated: true)
+		}
+	}
+	
+	private let outerRing = UIView()
+	private let innerShape = UIView()
+	private var lastLayoutBounds: CGRect = .zero
+	
+	private enum Metrics {
+		static let ringLineWidth: CGFloat = 4
+		static let recordInset: CGFloat = 11
+		static let stopInset: CGFloat = 21
+		static let stopCornerRadius: CGFloat = 7
+	}
+	
+	override init(frame: CGRect) {
+		super.init(frame: frame)
+		configure()
+	}
+	
+	required init?(coder: NSCoder) {
+		super.init(coder: coder)
+		configure()
+	}
+	
+	private func configure() {
+		backgroundColor = .clear
+		clipsToBounds = false
+		isAccessibilityElement = true
+		accessibilityTraits = .button
+		
+		outerRing.isUserInteractionEnabled = false
+		outerRing.backgroundColor = .clear
+		outerRing.layer.borderColor = UIColor.white.cgColor
+		outerRing.layer.borderWidth = Metrics.ringLineWidth
+		addSubview(outerRing)
+		
+		innerShape.isUserInteractionEnabled = false
+		innerShape.backgroundColor = .systemRed
+		addSubview(innerShape)
+		
+		applyInnerShape(animated: false)
+		applyEnabledAppearance()
+	}
+	
+	override func layoutSubviews() {
+		super.layoutSubviews()
+		// Re-layout only when bounds change, otherwise this interrupts the
+		// spring animation that morphs circle into rounded square.
+		guard lastLayoutBounds != bounds else { return }
+		lastLayoutBounds = bounds
+		
+		let side = min(bounds.width, bounds.height)
+		let ringSide = side - Metrics.ringLineWidth
+		outerRing.frame = CGRect(x: (bounds.width - ringSide) / 2,
+								 y: (bounds.height - ringSide) / 2,
+								 width: ringSide,
+								 height: ringSide)
+		outerRing.layer.cornerRadius = ringSide / 2
+		
+		let frame = innerShapeFrame()
+		innerShape.frame = frame
+		innerShape.layer.cornerRadius = isRecording ? Metrics.stopCornerRadius : frame.width / 2
+	}
+	
+	private func innerShapeFrame() -> CGRect {
+		let side = min(bounds.width, bounds.height)
+		let inset = isRecording ? Metrics.stopInset : Metrics.recordInset
+		let innerSide = side - inset * 2
+		return CGRect(x: (bounds.width - innerSide) / 2,
+					  y: (bounds.height - innerSide) / 2,
+					  width: innerSide,
+					  height: innerSide)
+	}
+	
+	private func applyInnerShape(animated: Bool) {
+		let frame = innerShapeFrame()
+		let radius = isRecording ? Metrics.stopCornerRadius : frame.width / 2
+		
+		if animated {
+			let radiusAnimation = CABasicAnimation(keyPath: "cornerRadius")
+			radiusAnimation.fromValue = innerShape.layer.cornerRadius
+			radiusAnimation.toValue = radius
+			radiusAnimation.duration = 0.24
+			radiusAnimation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+			innerShape.layer.add(radiusAnimation, forKey: "cornerRadius")
+			
+			UIView.animate(withDuration: 0.32, delay: 0, usingSpringWithDamping: 0.7,
+						   initialSpringVelocity: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+				self.innerShape.frame = frame
+			}
+		} else {
+			innerShape.frame = frame
+		}
+		
+		innerShape.layer.cornerRadius = radius
+		accessibilityLabel = isRecording ? "停止录制" : "开始录制"
+		accessibilityValue = isRecording ? "正在录制" : nil
+	}
+	
+	override var isEnabled: Bool {
+		didSet { applyEnabledAppearance() }
+	}
+	
+	private func applyEnabledAppearance() {
+		alpha = isEnabled ? 1.0 : 0.42
+	}
+	
+	override var isHighlighted: Bool {
+		didSet {
+			guard isHighlighted != oldValue else { return }
+			UIView.animate(withDuration: 0.12, delay: 0,
+						   options: [.beginFromCurrentState, .allowUserInteraction]) {
+				self.transform = self.isHighlighted
+					? CGAffineTransform(scaleX: 0.93, y: 0.93)
+					: .identity
+			}
+		}
+	}
+}
+
+// MARK: - Save Toast (iOS-style HUD)
+
+/// A lightweight, non-blocking capsule HUD: dark material background, an SF Symbol
+/// checkmark and a short message. Auto-dismisses; never intercepts touches.
+private final class SaveToastView: UIView {
+	static let viewTag = 20261129
+	
+	private let effectView = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterialDark))
+	
+	init(message: String) {
+		super.init(frame: .zero)
+		
+		isUserInteractionEnabled = false
+		backgroundColor = UIColor(white: 0.08, alpha: 0.55)
+		layer.cornerRadius = 22
+		layer.cornerCurve = .continuous
+		layer.shadowColor = UIColor.black.cgColor
+		layer.shadowOpacity = 0.28
+		layer.shadowRadius = 18
+		layer.shadowOffset = CGSize(width: 0, height: 8)
+		
+		effectView.translatesAutoresizingMaskIntoConstraints = false
+		effectView.clipsToBounds = true
+		effectView.layer.cornerRadius = 22
+		effectView.layer.cornerCurve = .continuous
+		addSubview(effectView)
+		NSLayoutConstraint.activate([
+			effectView.leadingAnchor.constraint(equalTo: leadingAnchor),
+			effectView.trailingAnchor.constraint(equalTo: trailingAnchor),
+			effectView.topAnchor.constraint(equalTo: topAnchor),
+			effectView.bottomAnchor.constraint(equalTo: bottomAnchor)
+		])
+		
+		let symbolConfiguration = UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
+		let symbolView = UIImageView(image: UIImage(systemName: "checkmark.circle.fill",
+													  withConfiguration: symbolConfiguration))
+		symbolView.tintColor = .systemGreen
+		symbolView.setContentHuggingPriority(.required, for: .horizontal)
+		
+		let label = UILabel()
+		label.text = message
+		label.textColor = .white
+		label.font = .preferredFont(forTextStyle: .subheadline)
+		label.adjustsFontForContentSizeCategory = true
+		label.numberOfLines = 1
+		
+		let stack = UIStackView(arrangedSubviews: [symbolView, label])
+		stack.translatesAutoresizingMaskIntoConstraints = false
+		stack.axis = .horizontal
+		stack.alignment = .center
+		stack.spacing = 9
+		addSubview(stack)
+		NSLayoutConstraint.activate([
+			stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+			stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+			stack.topAnchor.constraint(equalTo: topAnchor, constant: 11),
+			stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -11)
+		])
+	}
+	
+	required init?(coder: NSCoder) {
+		fatalError("init(coder:) has not been implemented")
 	}
 }
