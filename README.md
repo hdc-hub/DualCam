@@ -37,6 +37,7 @@
 
 ```
 DualCam/
+├── .git/                             Git 仓库：关联 GitHub，保留完整提交历史
 ├── README.md                         本说明（唯一使用入口）
 ├── 图标设计方案.md                   App 图标的图形概念 / 构图 / 配色 / 视觉层级 / 落地状态
 ├── LICENSE.txt                       Apple 示例代码许可（项目基于官方示例改造）
@@ -65,8 +66,10 @@ DualCam/
     └── project.pbxproj               Xcode 工程与构建配置（唯一必需工程文件）
 ```
 
+本目录已关联 GitHub（见第七章），因此保留 `.git/` 与完整提交历史。
+
 **未收录的内容**（均为缓存、用户态数据、旧备份或一次性产物，不影响构建与运行）：
-`.git/`、`.DS_Store`、`xcuserdata/`、`UserInterfaceState.xcuserstate`、`xcschemes/`、WorkspaceSettings、DerivedData、旧压缩包、验收截图、图标生成脚本与预览图、旧版 `安装说明.md`（内容已全部并入本 README）。
+`.DS_Store`、`xcuserdata/`、`UserInterfaceState.xcuserstate`、`xcschemes/`、WorkspaceSettings、DerivedData、旧压缩包、验收截图、图标生成脚本与预览图、旧版 `安装说明.md`（内容已全部并入本 README）。
 Xcode 首次打开工程时会自动重新生成所需的用户态与工作区文件。
 
 ---
@@ -201,6 +204,25 @@ xcrun devicectl device process launch --device <DEVICE_UDID> \
 
 ---
 
-## 七、许可
+## 七、版本管理与 GitHub
+
+| 项 | 值 |
+|---|---|
+| 远程仓库 | `git@github.com:hdc-hub/DualCam.git` · 公开仓库 [hdc-hub/DualCam](https://github.com/hdc-hub/DualCam) |
+| 分支 | `main`，与 `origin/main` 同步 |
+| 认证 | SSH（`gh` 已登录，SSH key 归属 hdc-hub；HTTPS 无凭据助手，故用 SSH） |
+| 提交身份 | 仅仓库内配置为 `Mr-loster` / noreply 邮箱，避免公开仓库泄露个人信息 |
+| 提交历史 | 保留原仓库 8 个提交，另有 1 个「整理项目结构」提交 |
+
+```bash
+git status                       # 查看改动
+git add -A && git commit -m "说明"
+git push origin main             # 推送到 GitHub
+git pull origin main             # 拉取远程更新
+```
+
+> 本目录是唯一的本地工作副本；代码与全部历史在 GitHub 上另有完整备份。
+
+## 八、许可
 
 基于 Apple 示例代码修改，原始许可见 [LICENSE.txt](LICENSE.txt)。本项目新增的界面、状态机、时长与暂停逻辑、图标设计均为自用改造。
