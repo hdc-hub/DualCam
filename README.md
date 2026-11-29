@@ -18,7 +18,8 @@
 ## 设备要求
 
 - iPhone XS / XR 及之后机型（A12 芯片以上；运行时以 `AVCaptureMultiCamSession.isMultiCamSupported` 判断），iPhone 13 Pro 完全支持
-- iOS 15.0+
+- iOS 17.0+（Xcode 27 构建时 `$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)` 解析出的实际最低版本）
+- 已采用 UIScene 生命周期：iOS 26 起 UIKit 对未适配的 App 发出运行时警告，用 iOS 27 SDK 构建时未适配会直接启动失败，详见 Apple [TN3187](https://developer.apple.com/documentation/technotes/tn3187-migrating-to-the-uikit-scene-based-life-cycle)
 - 模拟器没有多摄硬件，**必须真机运行**
 
 ## 安装
@@ -31,6 +32,7 @@
 - 删除了官方示例的 Metal 画中画合成器（分文件录制不需要），预览用两个独立的 `AVCaptureVideoPreviewLayer`
 - 采集格式锁定 30 fps，像素格式优先 420f（缓冲内存减半），HEVC 直编免转换
 - 硬件成本检测（`hardwareCost` / `systemPressureCost` > 1.0 自动降级）沿用官方示例逻辑
+- `Info.plist` 声明 `UIApplicationSceneManifest`，由 `SceneDelegate` 接管场景窗口；旧式 `@UIApplicationMain` + AppDelegate 持有 `window` 的写法在 iOS 27 上会被 UIKit 拒绝启动
 
 ## 已知限制
 
