@@ -16,6 +16,9 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 	override func viewDidLoad() {
 		super.viewDidLoad()
 		
+		// print() output is block-buffered through pipes (e.g. devicectl --console); make it line-buffered
+		setvbuf(stdout, nil, _IOLBF, 0)
+		
 		// Allow users to double tap to switch between the front and back cameras being in a PiP
 		let togglePiPDoubleTapGestureRecognizer = UITapGestureRecognizer(target: self, action: #selector(togglePiP))
 		togglePiPDoubleTapGestureRecognizer.numberOfTapsRequired = 2
@@ -52,19 +55,7 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 		to the sessionQueue so as not to block the main queue, which keeps the UI responsive.
 		*/
 		sessionQueue.async {
-			self.configureSession()
-			
-			if self.setupResult == .success && self.storedRecordingQuality != .hd720p {
-				/*
-				Both cameras start at 720p, which always fits in the session's hardware budget. Switch to the
-				resolution the user picked previously, falling back to 720p if it exceeds the budget.
-				*/
-				self.setRecordingQuality(self.storedRecordingQuality)
-				
-				DispatchQueue.main.async {
-					self.updateResolutionControlWithRecordingQuality()
-				}
-			}
+			self.checkAuthorizationAndConfigure()
 		}
 		
 		// Keep the screen awake
@@ -81,6 +72,7 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 				self.addObservers()
 				self.session.startRunning()
 				self.isSessionRunning = self.session.isRunning
+				print("Session running: \(self.isSessionRunning)")
 				
 			case .notAuthorized:
 				DispatchQueue.main.async {
@@ -264,6 +256,53 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 	
 	private let microphoneAudioDataOutput = AVCaptureAudioDataOutput()
 	
+	/*
+	Denied camera access leaves the session "successfully" configured but delivering no frames, which reads as a
+	black screen. Resolve the camera permission explicitly before configuring, and ask for the microphone along
+	the way so recording doesn't turn out silent later.
+	*/
+	private func checkAuthorizationAndConfigure() {
+		switch AVCaptureDevice.authorizationStatus(for: .video) {
+		case .authorized:
+			if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+				AVCaptureDevice.requestAccess(for: .audio) { _ in }
+			}
+			finishAuthorizationAndConfigure()
+			
+		case .notDetermined:
+			AVCaptureDevice.requestAccess(for: .video) { videoGranted in
+				guard videoGranted else {
+					self.sessionQueue.async { self.setupResult = .notAuthorized }
+					return
+				}
+				
+				AVCaptureDevice.requestAccess(for: .audio) { _ in
+					self.sessionQueue.async { self.finishAuthorizationAndConfigure() }
+				}
+			}
+			
+		default:
+			setupResult = .notAuthorized
+		}
+	}
+	
+	// Must be called on the session queue
+	private func finishAuthorizationAndConfigure() {
+		configureSession()
+		
+		if setupResult == .success && storedRecordingQuality != .hd720p {
+			/*
+			Both cameras start at 720p, which always fits in the session's hardware budget. Switch to the
+			resolution the user picked previously, falling back to 720p if it exceeds the budget.
+			*/
+			setRecordingQuality(storedRecordingQuality)
+			
+			DispatchQueue.main.async {
+				self.updateResolutionControlWithRecordingQuality()
+			}
+		}
+	}
+	
 	// Must be called on the session queue
 	private func configureSession() {
 		guard setupResult == .success else { return }
@@ -280,6 +319,7 @@ class ViewController: UIViewController, AVCaptureAudioDataOutputSampleBufferDele
 			session.commitConfiguration()
 			if setupResult == .success {
 				checkSystemCost()
+				print("Session configured: hardwareCost=\(session.hardwareCost), systemPressureCost=\(session.systemPressureCost)")
 			}
 		}
 
